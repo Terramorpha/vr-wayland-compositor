@@ -39,10 +39,8 @@ const Server = struct {
     backend: *wlr.Backend,
     renderer: *wlr.Renderer,
     allocator: *wlr.Allocator,
-    scene: *wlr.Scene,
 
     output_layout: *wlr.OutputLayout,
-    scene_output_layout: *wlr.SceneOutputLayout,
     new_output: wl.Listener(*wlr.Output) = .init(newOutput),
 
     xdg_shell: *wlr.XdgShell,
@@ -77,15 +75,12 @@ const Server = struct {
         const backend = try wlr.Backend.autocreate(loop, null);
         const renderer = try wlr.Renderer.autocreate(backend);
         const output_layout = try wlr.OutputLayout.create(wl_server);
-        const scene = try wlr.Scene.create();
         server.* = .{
             .wl_server = wl_server,
             .backend = backend,
             .renderer = renderer,
             .allocator = try wlr.Allocator.autocreate(backend, renderer),
-            .scene = scene,
             .output_layout = output_layout,
-            .scene_output_layout = try scene.attachOutputLayout(output_layout),
             .xdg_shell = try wlr.XdgShell.create(wl_server, 2),
             .seat = try wlr.Seat.create(wl_server, "default"),
             .cursor = try wlr.Cursor.create(),
@@ -172,14 +167,7 @@ const Server = struct {
         toplevel.* = .{
             .server = server,
             .xdg_toplevel = xdg_toplevel,
-            .scene_tree = server.scene.tree.createSceneXdgSurface(xdg_surface) catch {
-                gpa.destroy(toplevel);
-                std.log.err("failed to allocate new toplevel", .{});
-                return;
-            },
         };
-        toplevel.scene_tree.node.data = toplevel;
-        xdg_surface.data = toplevel.scene_tree;
 
         xdg_surface.surface.events.commit.add(&toplevel.commit);
         xdg_surface.surface.events.map.add(&toplevel.map);
@@ -190,31 +178,33 @@ const Server = struct {
     }
 
     fn newXdgPopup(_: *wl.Listener(*wlr.XdgPopup), xdg_popup: *wlr.XdgPopup) void {
-        const xdg_surface = xdg_popup.base;
+        _ = xdg_popup; // autofix
+        std.log.info("newXdgPopup", .{});
+        // const xdg_surface = xdg_popup.base;
 
-        // These asserts are fine since tinywl.zig doesn't support anything else that can
-        // make xdg popups (e.g. layer shell).
-        const parent = wlr.XdgSurface.tryFromWlrSurface(xdg_popup.parent.?) orelse return;
-        const parent_tree = @as(?*wlr.SceneTree, @ptrCast(@alignCast(parent.data))) orelse {
-            // The xdg surface user data could be left null due to allocation failure.
-            return;
-        };
-        const scene_tree = parent_tree.createSceneXdgSurface(xdg_surface) catch {
-            std.log.err("failed to allocate xdg popup node", .{});
-            return;
-        };
-        xdg_surface.data = scene_tree;
+        // // These asserts are fine since tinywl.zig doesn't support anything else that can
+        // // make xdg popups (e.g. layer shell).
+        // const parent = wlr.XdgSurface.tryFromWlrSurface(xdg_popup.parent.?) orelse return;
+        // const parent_tree = @as(?*wlr.SceneTree, @ptrCast(@alignCast(parent.data))) orelse {
+        //     // The xdg surface user data could be left null due to allocation failure.
+        //     return;
+        // };
+        // const scene_tree = parent_tree.createSceneXdgSurface(xdg_surface) catch {
+        //     std.log.err("failed to allocate xdg popup node", .{});
+        //     return;
+        // };
+        // xdg_surface.data = scene_tree;
 
-        const popup = gpa.create(Popup) catch {
-            std.log.err("failed to allocate new popup", .{});
-            return;
-        };
-        popup.* = .{
-            .xdg_popup = xdg_popup,
-        };
+        // const popup = gpa.create(Popup) catch {
+        //     std.log.err("failed to allocate new popup", .{});
+        //     return;
+        // };
+        // popup.* = .{
+        //     .xdg_popup = xdg_popup,
+        // };
 
-        xdg_surface.surface.events.commit.add(&popup.commit);
-        xdg_popup.events.destroy.add(&popup.destroy);
+        // xdg_surface.surface.events.commit.add(&popup.commit);
+        // xdg_popup.events.destroy.add(&popup.destroy);
     }
 
     const ViewAtResult = struct {
@@ -307,9 +297,12 @@ const Server = struct {
         listener: *wl.Listener(*wlr.Pointer.event.Motion),
         event: *wlr.Pointer.event.Motion,
     ) void {
-        const server: *Server = @fieldParentPtr("cursor_motion", listener);
-        server.cursor.move(event.device, event.delta_x, event.delta_y);
-        server.processCursorMotion(event.time_msec);
+        _ = listener; // autofix
+        _ = event; // autofix
+        std.log.info("cursorMotion", .{});
+        // const server: *Server = @fieldParentPtr("cursor_motion", listener);
+        // server.cursor.move(event.device, event.delta_x, event.delta_y);
+        // server.processCursorMotion(event.time_msec);
     }
 
     fn cursorMotionAbsolute(
@@ -322,72 +315,78 @@ const Server = struct {
     }
 
     fn processCursorMotion(server: *Server, time_msec: u32) void {
-        switch (server.cursor_mode) {
-            .passthrough => if (server.viewAt(server.cursor.x, server.cursor.y)) |res| {
-                server.seat.pointerNotifyEnter(res.surface, res.sx, res.sy);
-                server.seat.pointerNotifyMotion(time_msec, res.sx, res.sy);
-            } else {
-                server.cursor.setXcursor(server.cursor_mgr, "default");
-                server.seat.pointerClearFocus();
-            },
-            .move => {
-                const toplevel = server.grabbed_view.?;
-                toplevel.x = @as(i32, @intFromFloat(server.cursor.x - server.grab_x));
-                toplevel.y = @as(i32, @intFromFloat(server.cursor.y - server.grab_y));
-                toplevel.scene_tree.node.setPosition(toplevel.x, toplevel.y);
-            },
-            .resize => {
-                const toplevel = server.grabbed_view.?;
-                const border_x = @as(i32, @intFromFloat(server.cursor.x - server.grab_x));
-                const border_y = @as(i32, @intFromFloat(server.cursor.y - server.grab_y));
+        _ = server; // autofix
+        _ = time_msec; // autofix
+        std.log.info("processCursorMotion", .{});
+        // switch (server.cursor_mode) {
+        //     .passthrough => if (server.viewAt(server.cursor.x, server.cursor.y)) |res| {
+        //         server.seat.pointerNotifyEnter(res.surface, res.sx, res.sy);
+        //         server.seat.pointerNotifyMotion(time_msec, res.sx, res.sy);
+        //     } else {
+        //         server.cursor.setXcursor(server.cursor_mgr, "default");
+        //         server.seat.pointerClearFocus();
+        //     },
+        //     .move => {
+        //         const toplevel = server.grabbed_view.?;
+        //         toplevel.x = @as(i32, @intFromFloat(server.cursor.x - server.grab_x));
+        //         toplevel.y = @as(i32, @intFromFloat(server.cursor.y - server.grab_y));
+        //         toplevel.scene_tree.node.setPosition(toplevel.x, toplevel.y);
+        //     },
+        //     .resize => {
+        //         const toplevel = server.grabbed_view.?;
+        //         const border_x = @as(i32, @intFromFloat(server.cursor.x - server.grab_x));
+        //         const border_y = @as(i32, @intFromFloat(server.cursor.y - server.grab_y));
 
-                var new_left = server.grab_box.x;
-                var new_right = server.grab_box.x + server.grab_box.width;
-                var new_top = server.grab_box.y;
-                var new_bottom = server.grab_box.y + server.grab_box.height;
+        //         var new_left = server.grab_box.x;
+        //         var new_right = server.grab_box.x + server.grab_box.width;
+        //         var new_top = server.grab_box.y;
+        //         var new_bottom = server.grab_box.y + server.grab_box.height;
 
-                if (server.resize_edges.top) {
-                    new_top = border_y;
-                    if (new_top >= new_bottom)
-                        new_top = new_bottom - 1;
-                } else if (server.resize_edges.bottom) {
-                    new_bottom = border_y;
-                    if (new_bottom <= new_top)
-                        new_bottom = new_top + 1;
-                }
+        //         if (server.resize_edges.top) {
+        //             new_top = border_y;
+        //             if (new_top >= new_bottom)
+        //                 new_top = new_bottom - 1;
+        //         } else if (server.resize_edges.bottom) {
+        //             new_bottom = border_y;
+        //             if (new_bottom <= new_top)
+        //                 new_bottom = new_top + 1;
+        //         }
 
-                if (server.resize_edges.left) {
-                    new_left = border_x;
-                    if (new_left >= new_right)
-                        new_left = new_right - 1;
-                } else if (server.resize_edges.right) {
-                    new_right = border_x;
-                    if (new_right <= new_left)
-                        new_right = new_left + 1;
-                }
+        //         if (server.resize_edges.left) {
+        //             new_left = border_x;
+        //             if (new_left >= new_right)
+        //                 new_left = new_right - 1;
+        //         } else if (server.resize_edges.right) {
+        //             new_right = border_x;
+        //             if (new_right <= new_left)
+        //                 new_right = new_left + 1;
+        //         }
 
-                toplevel.x = new_left - toplevel.xdg_toplevel.base.geometry.x;
-                toplevel.y = new_top - toplevel.xdg_toplevel.base.geometry.y;
-                toplevel.scene_tree.node.setPosition(toplevel.x, toplevel.y);
+        //         toplevel.x = new_left - toplevel.xdg_toplevel.base.geometry.x;
+        //         toplevel.y = new_top - toplevel.xdg_toplevel.base.geometry.y;
+        //         toplevel.scene_tree.node.setPosition(toplevel.x, toplevel.y);
 
-                const new_width = new_right - new_left;
-                const new_height = new_bottom - new_top;
-                _ = toplevel.xdg_toplevel.setSize(new_width, new_height);
-            },
-        }
+        //         const new_width = new_right - new_left;
+        //         const new_height = new_bottom - new_top;
+        //         _ = toplevel.xdg_toplevel.setSize(new_width, new_height);
+        //     },
+        // }
     }
 
     fn cursorButton(
         listener: *wl.Listener(*wlr.Pointer.event.Button),
         event: *wlr.Pointer.event.Button,
     ) void {
-        const server: *Server = @fieldParentPtr("cursor_button", listener);
-        _ = server.seat.pointerNotifyButton(event.time_msec, event.button, event.state);
-        if (event.state == .released) {
-            server.cursor_mode = .passthrough;
-        } else if (server.viewAt(server.cursor.x, server.cursor.y)) |res| {
-            server.focusView(res.toplevel, res.surface);
-        }
+        _ = listener; // autofix
+        _ = event; // autofix
+        std.log.info("cursorButton", .{});
+        // const server: *Server = @fieldParentPtr("cursor_button", listener);
+        // _ = server.seat.pointerNotifyButton(event.time_msec, event.button, event.state);
+        // if (event.state == .released) {
+        //     server.cursor_mode = .passthrough;
+        // } else if (server.viewAt(server.cursor.x, server.cursor.y)) |res| {
+        //     server.focusView(res.toplevel, res.surface);
+        // }
     }
 
     fn cursorAxis(
@@ -449,19 +448,59 @@ const Output = struct {
         wlr_output.events.destroy.add(&output.destroy);
 
         const layout_output = try server.output_layout.addAuto(wlr_output);
+        _ = layout_output; // autofix
 
-        const scene_output = try server.scene.createSceneOutput(wlr_output);
-        server.scene_output_layout.addOutput(layout_output, scene_output);
+        // const scene_output = try server.scene.createSceneOutput(wlr_output);
+        // server.scene_output_layout.addOutput(layout_output, scene_output);
     }
 
     fn handleFrame(listener: *wl.Listener(*wlr.Output), _: *wlr.Output) void {
         const output: *Output = @fieldParentPtr("frame", listener);
+        const server = output.server;
 
-        const scene_output = output.server.scene.getSceneOutput(output.wlr_output).?;
-        _ = scene_output.commit(null);
+        const DRM_FORMAT_XRGB8888: u32 = 0x34325258;
+        const DRM_FORMAT_MOD_INTEL_Y_TILED_CCS: u64 = 0x0100000000000004;
 
-        var now = posix.clock_gettime(posix.CLOCK.MONOTONIC) catch @panic("CLOCK_MONOTONIC not supported");
-        scene_output.sendFrameDone(&now);
+        var modifiers = [_]u64{DRM_FORMAT_MOD_INTEL_Y_TILED_CCS};
+        const drm_format = wlr.DrmFormat{
+            .format = DRM_FORMAT_XRGB8888,
+            .len = 1,
+            .capacity = 1,
+            .modifiers = &modifiers,
+        };
+
+        const buffer = server.allocator.createBuffer(output.wlr_output.width, output.wlr_output.height, &drm_format) orelse {
+            std.log.err("BUFFER CREATION FAILED", .{});
+            return;
+        };
+        defer buffer.drop();
+
+        // Begin rendering pass - this sets up GL context and binds framebuffer
+        const pass = server.renderer.beginBufferPass(buffer, null) catch {
+            std.log.err("beginBufferPass failed", .{});
+            return;
+        };
+
+        // Now do manual OpenGL rendering
+        const c = @cImport({
+            @cInclude("GLES2/gl2.h");
+        });
+
+        c.glViewport(0, 0, @intCast(output.wlr_output.width), @intCast(output.wlr_output.height));
+        c.glClearColor(1.0, 0.0, 0.0, 1.0);
+        c.glClear(c.GL_COLOR_BUFFER_BIT);
+
+        // Submit the render pass (finalizes rendering)
+        _ = pass.submit();
+
+        var state = wlr.Output.State.init();
+        defer state.finish();
+        state.setBuffer(buffer);
+
+        if (!output.wlr_output.commitState(&state)) {
+            std.log.err("COMMIT FAILED!", .{});
+            return;
+        }
     }
 
     fn handleRequestState(
@@ -488,7 +527,6 @@ const Toplevel = struct {
     server: *Server,
     link: wl.list.Link = undefined,
     xdg_toplevel: *wlr.XdgToplevel,
-    scene_tree: *wlr.SceneTree,
 
     x: i32 = 0,
     y: i32 = 0,
@@ -510,7 +548,7 @@ const Toplevel = struct {
     fn handleMap(listener: *wl.Listener(void)) void {
         const toplevel: *Toplevel = @fieldParentPtr("map", listener);
         toplevel.server.toplevels.prepend(toplevel);
-        toplevel.server.focusView(toplevel, toplevel.xdg_toplevel.base.surface);
+        // toplevel.server.focusView(toplevel, toplevel.xdg_toplevel.base.surface);
     }
 
     fn handleUnmap(listener: *wl.Listener(void)) void {
@@ -632,26 +670,30 @@ const Keyboard = struct {
     }
 
     fn handleKey(listener: *wl.Listener(*wlr.Keyboard.event.Key), event: *wlr.Keyboard.event.Key) void {
-        const keyboard: *Keyboard = @fieldParentPtr("key", listener);
-        const wlr_keyboard = keyboard.device.toKeyboard();
+        _ = listener; // autofix
+        _ = event; // autofix
+        std.log.info("handleKey", .{});
 
-        // Translate libinput keycode -> xkbcommon
-        const keycode = event.keycode + 8;
+        // const keyboard: *Keyboard = @fieldParentPtr("key", listener);
+        // const wlr_keyboard = keyboard.device.toKeyboard();
 
-        var handled = false;
-        if (wlr_keyboard.getModifiers().alt and event.state == .pressed) {
-            for (wlr_keyboard.xkb_state.?.keyGetSyms(keycode)) |sym| {
-                if (keyboard.server.handleKeybind(sym)) {
-                    handled = true;
-                    break;
-                }
-            }
-        }
+        // // Translate libinput keycode -> xkbcommon
+        // const keycode = event.keycode + 8;
 
-        if (!handled) {
-            keyboard.server.seat.setKeyboard(wlr_keyboard);
-            keyboard.server.seat.keyboardNotifyKey(event.time_msec, event.keycode, event.state);
-        }
+        // var handled = false;
+        // if (wlr_keyboard.getModifiers().alt and event.state == .pressed) {
+        //     for (wlr_keyboard.xkb_state.?.keyGetSyms(keycode)) |sym| {
+        //         if (keyboard.server.handleKeybind(sym)) {
+        //             handled = true;
+        //             break;
+        //         }
+        //     }
+        // }
+
+        // if (!handled) {
+        //     keyboard.server.seat.setKeyboard(wlr_keyboard);
+        //     keyboard.server.seat.keyboardNotifyKey(event.time_msec, event.keycode, event.state);
+        // }
     }
 
     fn handleDestroy(listener: *wl.Listener(*wlr.InputDevice), _: *wlr.InputDevice) void {

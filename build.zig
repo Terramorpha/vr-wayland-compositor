@@ -6,8 +6,6 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    // const profile = b.path(b.fmt("{s}/lib"))
-
     const scanner = Scanner.create(b, .{});
 
     scanner.addSystemProtocol("stable/xdg-shell/xdg-shell.xml");
@@ -26,7 +24,6 @@ pub fn build(b: *std.Build) void {
     const xkbcommon = b.dependency("xkbcommon", .{}).module("xkbcommon");
     const pixman = b.dependency("pixman", .{}).module("pixman");
     const wlroots = b.dependency("wlroots", .{}).module("wlroots");
-    const zgl = b.dependency("zgl", .{}).module("zgl");
 
     wlroots.addImport("wayland", wayland);
     wlroots.addImport("xkbcommon", xkbcommon);
@@ -49,14 +46,15 @@ pub fn build(b: *std.Build) void {
 
     exe.linkLibC();
 
+    exe.root_module.addImport("pixman", pixman);
     exe.root_module.addImport("wayland", wayland);
     exe.root_module.addImport("xkbcommon", xkbcommon);
     exe.root_module.addImport("wlroots", wlroots);
-    exe.root_module.addImport("gl", zgl);
 
     exe.linkSystemLibrary("wayland-server");
     exe.linkSystemLibrary("xkbcommon");
     exe.linkSystemLibrary("pixman-1");
+    exe.linkSystemLibrary("GLESv2");
 
     b.installArtifact(exe);
     const run_step = b.step("run", "Run the app");
