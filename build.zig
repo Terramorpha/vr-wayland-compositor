@@ -45,16 +45,18 @@ pub fn build(b: *std.Build) void {
     });
 
     exe.linkLibC();
-
     exe.root_module.addImport("pixman", pixman);
     exe.root_module.addImport("wayland", wayland);
+    exe.root_module.addImport("wayland-DWLR_USE_UNSTABLE", wayland);
     exe.root_module.addImport("xkbcommon", xkbcommon);
     exe.root_module.addImport("wlroots", wlroots);
+    exe.root_module.addCMacro("WLR_USE_UNSTABLE", "");
 
     exe.linkSystemLibrary("wayland-server");
     exe.linkSystemLibrary("xkbcommon");
     exe.linkSystemLibrary("pixman-1");
     exe.linkSystemLibrary("GLESv2");
+    exe.linkSystemLibrary("wlroots-0.19");
 
     b.installArtifact(exe);
     const run_step = b.step("run", "Run the app");
