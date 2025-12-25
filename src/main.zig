@@ -1,5 +1,6 @@
 const std = @import("std");
 const posix = std.posix;
+const gpa = std.heap.c_allocator;
 
 const wl = @import("wayland").server.wl;
 const wlr = @import("wlroots");
@@ -18,10 +19,11 @@ const drm = @cImport({
     @cInclude("drm/drm_fourcc.h");
 });
 
-const gpa = std.heap.c_allocator;
-
 // Define GL_BGRA_EXT if not available
 const GL_BGRA_EXT: c_uint = 0x80E1;
+
+const Mat4 = [4 * 4]f32;
+const Vec4 = [4]f32;
 
 pub fn main() anyerror!void {
     wlr.log.init(.debug, null);
@@ -79,6 +81,9 @@ const Server = struct {
     grab_box: wlr.Box = undefined,
     resize_edges: wlr.Edges = .{},
     shader_program: ?ShaderProgram = null,
+
+    camera: Camera = .{},
+    movement: Movement = .{ .held = .{} },
 
     fn init(server: *Server) !void {
         const wl_server = try wl.Server.create();
@@ -143,6 +148,9 @@ const Server = struct {
         var state = wlr.Output.State.init();
         defer state.finish();
         state.setEnabled(true);
+
+        state.setScale(4.0);
+
         if (wlr_output.preferredMode()) |mode| state.setMode(mode);
         if (!wlr_output.commitState(&state)) return;
         Output.create(server, wlr_output) catch {
@@ -159,7 +167,18 @@ const Server = struct {
             std.log.err("failed to allocate new toplevel", .{});
             return;
         };
-        toplevel.* = .{ .server = server, .xdg_toplevel = xdg_toplevel };
+
+        toplevel.* = .{
+            .server = server,
+            .xdg_toplevel = xdg_toplevel,
+            .position = .{
+                .x = 0.0,
+                .y = 0.0,
+                .z = 1.0,
+                .yaw = 0.0,
+                .scale = 1.0,
+            },
+        };
         xdg_surface.surface.events.commit.add(&toplevel.commit);
         xdg_surface.surface.events.map.add(&toplevel.map);
         xdg_surface.surface.events.unmap.add(&toplevel.unmap);
@@ -242,6 +261,20 @@ const Output = struct {
         const output: *Output = @fieldParentPtr("frame", listener);
         const server = output.server;
 
+        // Movement
+
+        if (server.movement.held.contains(.w)) server.camera.moveForward(0.01);
+        if (server.movement.held.contains(.s)) server.camera.moveForward(-0.01);
+        if (server.movement.held.contains(.a)) server.camera.moveRight(-0.01);
+        if (server.movement.held.contains(.d)) server.camera.moveRight(0.01);
+
+        if (server.movement.held.contains(.i)) server.camera.pitch += 0.01;
+        if (server.movement.held.contains(.k)) server.camera.pitch -= 0.01;
+        if (server.movement.held.contains(.j)) server.camera.yaw -= 0.01;
+        if (server.movement.held.contains(.l)) server.camera.yaw += 0.01;
+
+        // End of movement
+
         const DRM_FORMAT_MOD_INTEL_Y_TILED_CCS: u64 = 0x0100000000000004;
         var modifiers = [_]u64{DRM_FORMAT_MOD_INTEL_Y_TILED_CCS};
         const drm_format = wlr.DrmFormat{
@@ -277,9 +310,14 @@ const Output = struct {
         gl.glClearColor(0.2, 0.2, 0.2, 1.0); // Dark gray, not red
         gl.glClear(gl.GL_COLOR_BUFFER_BIT);
 
+        gl.glTexParameterf(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MAX_ANISOTROPY_EXT, 16.0);
+        // Enable alpha blending
+        gl.glEnable(gl.GL_BLEND);
+        gl.glBlendFunc(gl.GL_SRC_ALPHA, gl.GL_ONE_MINUS_SRC_ALPHA);
+
         var it = server.toplevels.iterator(.forward);
         while (it.next()) |tl| {
-            const texture = tl.xdg_toplevel.base.surface.getTexture().?;
+            const texture = tl.xdg_toplevel.base.surface.getTexture() orelse continue;
 
             const wlr_gles2 = @cImport({
                 @cInclude("wlr/render/gles2.h");
@@ -288,7 +326,21 @@ const Output = struct {
             var attribs: wlr_gles2.struct_wlr_gles2_texture_attribs = undefined;
             wlr_gles2.wlr_gles2_texture_get_attribs(@ptrCast(@alignCast(@constCast(texture))), &attribs);
 
-            shader_program.renderTexturedQuad(attribs.tex);
+            const model = mat4Model(tl.position);
+
+            const view = server.camera.getViewMatrix();
+
+            const projection = mat4Perspective(std.math.pi / 2.0, 1.0, 0.1, 100.0);
+
+            const xyzw_position = [4]f32{ tl.position.x, tl.position.y, tl.position.z, 1.0 };
+            const modeled = mat4VecMul(model, xyzw_position);
+            const projected = mat4VecMul(projection, modeled);
+            std.log.info("camera: {any}", .{server.camera});
+            std.log.info("normal: {any}", .{xyzw_position});
+            std.log.info("modeled: {any}", .{modeled});
+            std.log.info("projected: {any}", .{projected});
+
+            shader_program.renderTexturedQuad(attribs.tex, model, view, projection);
         }
 
         _ = pass.submit();
@@ -325,6 +377,8 @@ const Toplevel = struct {
     destroy: wl.Listener(void) = .init(handleDestroy),
     request_move: wl.Listener(*wlr.XdgToplevel.event.Move) = .init(handleRequestMove),
     request_resize: wl.Listener(*wlr.XdgToplevel.event.Resize) = .init(handleRequestResize),
+
+    position: BillboardCoord,
 
     fn handleCommit(listener: *wl.Listener(*wlr.Surface), _: *wlr.Surface) void {
         const toplevel: *Toplevel = @fieldParentPtr("commit", listener);
@@ -388,7 +442,46 @@ const Keyboard = struct {
         keyboard.server.seat.keyboardNotifyModifiers(&wlr_keyboard.modifiers);
     }
 
-    fn handleKey(_: *wl.Listener(*wlr.Keyboard.event.Key), _: *wlr.Keyboard.event.Key) void {}
+    fn handleKey(listener: *wl.Listener(*wlr.Keyboard.event.Key), event: *wlr.Keyboard.event.Key) void {
+        const keyboard: *Keyboard = @fieldParentPtr("key", listener);
+        const server = keyboard.server;
+        const wlr_keyboard = keyboard.device.toKeyboard();
+
+        const keycode = event.keycode + 8;
+        const syms = wlr_keyboard.xkb_state.?.keyGetSyms(keycode);
+
+        for (syms) |sym| {
+            const key_enum: ?MovementKey = switch (@intFromEnum(sym)) {
+                xkb.Keysym.w => .w,
+                xkb.Keysym.a => .a,
+                xkb.Keysym.s => .s,
+                xkb.Keysym.d => .d,
+                xkb.Keysym.i => .i,
+                xkb.Keysym.j => .j,
+                xkb.Keysym.k => .k,
+                xkb.Keysym.l => .l,
+                xkb.Keysym.Escape => blk: {
+                    if (event.state == .pressed) server.wl_server.terminate();
+                    break :blk null;
+                },
+                else => null,
+            };
+
+            if (key_enum) |k| {
+                // Update held key state
+                if (event.state == .pressed) {
+                    server.movement.held.insert(k);
+                } else {
+                    server.movement.held.remove(k);
+                }
+                return; // Don't forward movement keys to clients
+            }
+        }
+
+        // Forward unhandled keys to client
+        server.seat.setKeyboard(wlr_keyboard);
+        server.seat.keyboardNotifyKey(event.time_msec, event.keycode, event.state);
+    }
 
     fn handleDestroy(listener: *wl.Listener(*wlr.InputDevice), _: *wlr.InputDevice) void {
         const keyboard: *Keyboard = @fieldParentPtr("destroy", listener);
@@ -431,8 +524,10 @@ const ShaderProgram = struct {
             \\attribute vec2 aTexCoord;
             \\varying vec2 TexCoord;
             \\uniform mat4 model;
+            \\uniform mat4 view;
+            \\uniform mat4 projection;
             \\void main() {
-            \\    gl_Position = model * vec4(aPos, 1.0);
+            \\    gl_Position = projection * view * model * vec4(aPos, 1.0);
             \\    TexCoord = aTexCoord;
             \\}
         ;
@@ -440,10 +535,10 @@ const ShaderProgram = struct {
         const fragment_src =
             \\precision mediump float;
             \\varying vec2 TexCoord;
-            \\uniform sampler2D texture1;
+            \\uniform sampler2D texture;
             \\void main() {
             \\    // gl_FragColor = vec4(1.0, 0.0, 1.0, 1.0);
-            \\    gl_FragColor = texture2D(texture1, TexCoord);
+            \\    gl_FragColor = texture2D(texture, TexCoord);
             \\}
         ;
 
@@ -469,10 +564,10 @@ const ShaderProgram = struct {
         }
 
         const vertices = [_]f32{
-            -0.5, -0.5, 0.0, 0.0, 1.0,
-            0.5,  -0.5, 0.0, 1.0, 1.0,
-            0.5,  0.5,  0.0, 1.0, 0.0,
-            -0.5, 0.5,  0.0, 0.0, 0.0,
+            -0.5, -0.5, 0.0, 0.0, 0.0,
+            0.5,  -0.5, 0.0, 1.0, 0.0,
+            0.5,  0.5,  0.0, 1.0, 1.0,
+            -0.5, 0.5,  0.0, 0.0, 1.0,
         };
         const indices = [_]c_uint{ 0, 1, 2, 2, 3, 0 };
 
@@ -490,7 +585,7 @@ const ShaderProgram = struct {
         return .{ .program = program, .vbo = vbo, .ebo = ebo };
     }
 
-    fn renderTexturedQuad(self: *const @This(), texture: c_uint) void {
+    fn renderTexturedQuad(self: *const @This(), texture: c_uint, model: Mat4, view: Mat4, projection: Mat4) void {
         gl.glUseProgram(self.program);
 
         // SET TEXTURE PARAMETERS ON WLROOTS TEXTURE
@@ -513,16 +608,17 @@ const ShaderProgram = struct {
         gl.glEnableVertexAttribArray(@intCast(tex_attrib));
         gl.glVertexAttribPointer(@intCast(tex_attrib), 2, gl.GL_FLOAT, gl.GL_FALSE, 5 * @sizeOf(f32), @ptrFromInt(3 * @sizeOf(f32)));
 
-        const model_loc = gl.glGetUniformLocation(self.program, "model");
-        const tex_loc = gl.glGetUniformLocation(self.program, "texture1");
+        // On set les transformations
+        const model2world_loc = gl.glGetUniformLocation(self.program, "model");
+        const world2camera_loc = gl.glGetUniformLocation(self.program, "view");
+        const camera2clip_loc = gl.glGetUniformLocation(self.program, "projection");
 
-        const identity = [_]f32{
-            1.0, 0.0, 0.0, 0.0,
-            0.0, 1.0, 0.0, 0.0,
-            0.0, 0.0, 1.0, 0.0,
-            0.0, 0.0, 0.0, 1.0,
-        };
-        gl.glUniformMatrix4fv(model_loc, 1, gl.GL_FALSE, &identity);
+        const tex_loc = gl.glGetUniformLocation(self.program, "texture");
+
+        gl.glUniformMatrix4fv(model2world_loc, 1, gl.GL_TRUE, &model);
+        gl.glUniformMatrix4fv(world2camera_loc, 1, gl.GL_TRUE, &view);
+        gl.glUniformMatrix4fv(camera2clip_loc, 1, gl.GL_TRUE, &projection);
+
         gl.glActiveTexture(gl.GL_TEXTURE0);
         gl.glBindTexture(gl.GL_TEXTURE_2D, texture);
         gl.glUniform1i(tex_loc, 0);
@@ -546,4 +642,179 @@ const ShaderProgram = struct {
         gl.glDeleteBuffers(1, &self.ebo);
         gl.glDeleteProgram(self.program);
     }
+};
+
+fn mat4Model(c: BillboardCoord) Mat4 {
+    const cos = @cos(c.yaw);
+    const sin = @sin(c.yaw);
+
+    const scale = c.scale;
+    const x = c.x;
+    const y = c.y;
+    const z = c.z;
+
+    return [_]f32{
+        cos * scale,  0.0,   scale * sin, x,
+        0.0,          scale, 0.0,         y,
+        -scale * sin, 0.0,   scale * cos, z,
+        0.0,          0.0,   0.0,         1.0,
+    };
+}
+
+fn mat4Perspective(fov_radians: f32, aspect: f32, near: f32, far: f32) Mat4 {
+    const f = 1.0 / @tan(fov_radians / 2.0);
+    const range_inv = 1.0 / (far - near);
+
+    // return [_]f32{
+    //     f / aspect, 0.0, 0.0,                       0.0,
+    //     0.0,        f,   0.0,                       0.0,
+    //     0.0,        0.0, -(near + far) * range_inv, 2.0 * near * far * range_inv,
+    //     0.0,        0.0, 1.0,                       0.0,
+    // };
+
+    // return [_]f32{
+    //     f / aspect, 0.0, 0.0, 0.0,
+    //     0.0,        f,   0.0, 0.0,
+    //     0.0,        0.0, 1.0, 0.0,
+    //     0.0,        0.0, 0.0, 1.0,
+    // };
+
+    return [_]f32{
+        f / aspect, 0.0, 0.0,             0.0,
+        0.0,        f,   0.0,             0.0,
+        0.0,        0.0, far * range_inv, -near * far * range_inv,
+        0.0,        0.0, 1.0,             0.0,
+    };
+}
+
+const mat4_identity: Mat4 = [_]f32{
+    1.0, 0.0, 0.0, 0.0,
+    0.0, 1.0, 0.0, 0.0,
+    0.0, 0.0, 1.0, 0.0,
+    0.0, 0.0, 0.0, 1.0,
+};
+
+const BillboardCoord = struct {
+    x: f32,
+    y: f32,
+    z: f32,
+    yaw: f32,
+    scale: f32,
+};
+
+fn mat4VecMul(mat: Mat4, vec: Vec4) Vec4 {
+    return [4]f32{
+        mat[0] * vec[0] +
+            mat[1] * vec[1] +
+            mat[2] * vec[2] +
+            mat[3] * vec[3],
+        mat[4] * vec[0] +
+            mat[5] * vec[1] +
+            mat[6] * vec[2] +
+            mat[7] * vec[3],
+        mat[8] * vec[0] +
+            mat[9] * vec[1] +
+            mat[10] * vec[2] +
+            mat[11] * vec[3],
+        mat[12] * vec[0] +
+            mat[13] * vec[1] +
+            mat[14] * vec[2] +
+            mat[15] * vec[3],
+    };
+}
+
+const Camera = struct {
+    x: f32 = 0.0,
+    y: f32 = 0.0,
+    z: f32 = -3.0,
+    yaw: f32 = 0.0,
+    pitch: f32 = 0.0,
+
+    fn getViewMatrix(self: Camera) Mat4 {
+        const cos_yaw = @cos(self.yaw);
+        const sin_yaw = @sin(self.yaw);
+        const cos_pitch = @cos(self.pitch);
+        const sin_pitch = @sin(self.pitch);
+
+        // Build camera matrix (camera to world), then invert it
+        // Yaw rotation (around Y)
+        const yaw_rot = [_]f32{
+            cos_yaw,  0.0, sin_yaw, 0.0,
+            0.0,      1.0, 0.0,     0.0,
+            -sin_yaw, 0.0, cos_yaw, 0.0,
+            0.0,      0.0, 0.0,     1.0,
+        };
+
+        // Pitch rotation (around X)
+        const pitch_rot = [_]f32{
+            1.0, 0.0,       0.0,        0.0,
+            0.0, cos_pitch, -sin_pitch, 0.0,
+            0.0, sin_pitch, cos_pitch,  0.0,
+            0.0, 0.0,       0.0,        1.0,
+        };
+
+        // Multiply: pitch * yaw
+        const rot = mat4Mul(yaw_rot, pitch_rot);
+
+        // Transpose rotation (invert it)
+        const rot_inv = [_]f32{
+            rot[0], rot[4], rot[8],  0.0,
+            rot[1], rot[5], rot[9],  0.0,
+            rot[2], rot[6], rot[10], 0.0,
+            0.0,    0.0,    0.0,     1.0,
+        };
+
+        // Translation (negate position)
+        const trans = [_]f32{
+            1.0, 0.0, 0.0, -self.x,
+            0.0, 1.0, 0.0, -self.y,
+            0.0, 0.0, 1.0, -self.z,
+            0.0, 0.0, 0.0, 1.0,
+        };
+
+        // View = rotation_inv * translation
+        return mat4Mul(rot_inv, trans);
+    }
+
+    fn moveForward(self: *Camera, amount: f32) void {
+        self.x += @cos(self.pitch) * @sin(self.yaw) * amount;
+        self.z += @cos(self.pitch) * @cos(self.yaw) * amount;
+    }
+
+    fn moveRight(self: *Camera, amount: f32) void {
+        self.x += @cos(self.yaw) * amount;
+        self.z -= @sin(self.yaw) * amount;
+    }
+};
+
+fn mat4Mul(a: Mat4, b: Mat4) Mat4 {
+    var result: Mat4 = undefined;
+    var i: usize = 0;
+    while (i < 4) : (i += 1) {
+        var j: usize = 0;
+        while (j < 4) : (j += 1) {
+            result[i * 4 + j] =
+                a[i * 4 + 0] * b[0 * 4 + j] +
+                a[i * 4 + 1] * b[1 * 4 + j] +
+                a[i * 4 + 2] * b[2 * 4 + j] +
+                a[i * 4 + 3] * b[3 * 4 + j];
+        }
+    }
+    return result;
+}
+
+const MovementKey = enum {
+    w,
+    a,
+    s,
+    d,
+
+    i,
+    j,
+    k,
+    l,
+};
+
+const Movement = struct {
+    held: std.EnumSet(MovementKey),
 };
