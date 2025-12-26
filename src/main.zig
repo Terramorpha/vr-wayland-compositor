@@ -2,6 +2,9 @@ const std = @import("std");
 const posix = std.posix;
 const gpa = std.heap.c_allocator;
 
+const arrays = @import("./arrays.zig");
+const Mat4 = arrays.Mat4;
+const Vec4 = arrays.Vec4;
 const wl = @import("wayland").server.wl;
 const wlr = @import("wlroots");
 const xkb = @import("xkbcommon");
@@ -22,11 +25,8 @@ const drm = @cImport({
 // Define GL_BGRA_EXT if not available
 const GL_BGRA_EXT: c_uint = 0x80E1;
 
-const Mat4 = [4 * 4]f32;
-const Vec4 = [4]f32;
-
 pub fn main() anyerror!void {
-    wlr.log.init(.debug, null);
+    // wlr.log.init(.debug, null);
 
     var server: Server = undefined;
     try server.init();
@@ -75,15 +75,14 @@ const Server = struct {
     cursor_axis: wl.Listener(*wlr.Pointer.event.Axis) = .init(cursorAxis),
     cursor_frame: wl.Listener(*wlr.Cursor) = .init(cursorFrame),
     cursor_mode: enum { passthrough, move, resize } = .passthrough,
-    grabbed_view: ?*Toplevel = null,
-    grab_x: f64 = 0,
-    grab_y: f64 = 0,
-    grab_box: wlr.Box = undefined,
-    resize_edges: wlr.Edges = .{},
+
     shader_program: ?ShaderProgram = null,
+
+    active: ?*Toplevel = null,
 
     camera: Camera = .{},
     movement: Movement = .{ .held = .{} },
+    pointer: Pointer = .{},
 
     fn init(server: *Server) !void {
         const wl_server = try wl.Server.create();
@@ -149,7 +148,7 @@ const Server = struct {
         defer state.finish();
         state.setEnabled(true);
 
-        state.setScale(4.0);
+        // state.setScale(64.0);
 
         if (wlr_output.preferredMode()) |mode| state.setMode(mode);
         if (!wlr_output.commitState(&state)) return;
@@ -172,7 +171,7 @@ const Server = struct {
             .server = server,
             .xdg_toplevel = xdg_toplevel,
             .position = .{
-                .x = 0.0,
+                .x = 0.5,
                 .y = 0.0,
                 .z = 1.0,
                 .yaw = 0.0,
@@ -187,7 +186,12 @@ const Server = struct {
         xdg_toplevel.events.request_resize.add(&toplevel.request_resize);
     }
 
-    fn newXdgPopup(_: *wl.Listener(*wlr.XdgPopup), _: *wlr.XdgPopup) void {}
+    fn newXdgPopup(listener: *wl.Listener(*wlr.XdgPopup), popup: *wlr.XdgPopup) void {
+        const server = @fieldParentPtr("new_xdg_popup", listener);
+
+        popup.
+        
+    }
 
     fn newInput(listener: *wl.Listener(*wlr.InputDevice), device: *wlr.InputDevice) void {
         const server: *Server = @fieldParentPtr("new_input", listener);
@@ -216,18 +220,72 @@ const Server = struct {
         server.seat.setSelection(event.source, event.serial);
     }
 
-    fn cursorMotion(_: *wl.Listener(*wlr.Pointer.event.Motion), _: *wlr.Pointer.event.Motion) void {}
+    fn cursorMotion(_: *wl.Listener(*wlr.Pointer.event.Motion), motion: *wlr.Pointer.event.Motion) void {
+        _ = motion; // autofix
+
+    }
+
+    fn updateState(server: *@This(), time_msec: i64) void {
+        const camera_ray = server.camera.rayTowards(server.pointer.x, server.pointer.y);
+
+        if (server.toplevelAt(camera_ray)) |r| {
+            const surface = r.window.xdg_toplevel.base.surface;
+            const sx = @as(f64, @floatCast(r.lx + 0.5)) * @as(f64, @floatFromInt(surface.current.width));
+            const sy = @as(f64, @floatCast(r.ly + 0.5)) * @as(f64, @floatFromInt(surface.current.height));
+
+            std.log.info("window pos: {} {}", .{ sx, sy });
+
+            if (server.active) |old_active| {
+                if (old_active == r.window) {
+                    // Same window, just motion
+                    server.seat.pointerNotifyMotion(@intCast(time_msec), sx, sy);
+                } else {
+                    // Different window - clear focus first, then enter new
+                    server.seat.pointerNotifyClearFocus();
+                    server.seat.pointerNotifyEnter(r.window.xdg_toplevel.base.surface, sx, sy);
+                    server.active = r.window;
+                    // Also set keyboard focus
+                    // server.seat.keyboardNotifyEnter(r.window.xdg_toplevel.base.surface, null, 0);
+                }
+            } else {
+                // No previous focus
+                server.active = r.window;
+                server.seat.pointerNotifyEnter(r.window.xdg_toplevel.base.surface, sx, sy);
+                // server.seat.keyboardNotifyEnter(r.window.xdg_toplevel.base.surface, null, 0);
+            }
+        } else {
+            if (server.active != null) {
+                server.seat.pointerNotifyClearFocus();
+                server.active = null;
+            }
+        }
+
+        server.seat.pointerNotifyFrame();
+    }
+
     fn cursorMotionAbsolute(listener: *wl.Listener(*wlr.Pointer.event.MotionAbsolute), event: *wlr.Pointer.event.MotionAbsolute) void {
         const server: *Server = @fieldParentPtr("cursor_motion_absolute", listener);
         server.cursor.warpAbsolute(event.device, event.x, event.y);
+        server.pointer.x = @floatCast(event.x * 2.0 - 1.0);
+        server.pointer.y = @floatCast(event.y * 2.0 - 1.0);
+        server.updateState(timeMsec());
     }
     fn processCursorMotion(_: *Server, _: u32) void {}
-    fn cursorButton(_: *wl.Listener(*wlr.Pointer.event.Button), _: *wlr.Pointer.event.Button) void {}
+    fn cursorButton(listener: *wl.Listener(*wlr.Pointer.event.Button), event: *wlr.Pointer.event.Button) void {
+        const server: *Server = @fieldParentPtr("cursor_button", listener);
+
+        // Forward button event to the focused surface
+        _ = server.seat.pointerNotifyButton(event.time_msec, event.button, event.state);
+
+        // Frame event to commit the button press/release
+        server.seat.pointerNotifyFrame();
+    }
     fn cursorAxis(listener: *wl.Listener(*wlr.Pointer.event.Axis), event: *wlr.Pointer.event.Axis) void {
         const server: *Server = @fieldParentPtr("cursor_axis", listener);
         server.seat.pointerNotifyAxis(event.time_msec, event.orientation, event.delta, event.delta_discrete, event.source, event.relative_direction);
     }
     fn cursorFrame(listener: *wl.Listener(*wlr.Cursor), _: *wlr.Cursor) void {
+        std.log.info("cursorFrame", .{});
         const server: *Server = @fieldParentPtr("cursor_frame", listener);
         server.seat.pointerNotifyFrame();
     }
@@ -237,6 +295,32 @@ const Server = struct {
             else => return false,
         }
         return true;
+    }
+
+    fn toplevelAt(server: *Server, ray: Ray) ?struct { window: *Toplevel, lx: f32, ly: f32 } {
+        var it = server.toplevels.iterator(.forward);
+        while (it.next()) |tl| {
+            const model = mat4Model(tl.position);
+
+            const plane = tl.position.plane();
+
+            if (intersectRayPlane(ray, plane)) |t| {
+                if (t > 0) {
+                    const point = ray.origin.plus(ray.direction.scale(t));
+
+                    const model_inv = model.homogeneousInverse();
+                    const model_point = model_inv.vecMul(point);
+
+                    if (@abs(model_point.x) < 0.5 and @abs(model_point.y) < 0.5)
+                        return .{
+                            .window = tl,
+                            .lx = model_point.x,
+                            .ly = model_point.y,
+                        };
+                }
+            }
+        }
+        return null;
     }
 };
 
@@ -261,17 +345,50 @@ const Output = struct {
         const output: *Output = @fieldParentPtr("frame", listener);
         const server = output.server;
 
+        // Logging
+
+        std.log.info("active window: {}", .{server.active != null});
+
         // Movement
 
-        if (server.movement.held.contains(.w)) server.camera.moveForward(0.01);
-        if (server.movement.held.contains(.s)) server.camera.moveForward(-0.01);
-        if (server.movement.held.contains(.a)) server.camera.moveRight(-0.01);
-        if (server.movement.held.contains(.d)) server.camera.moveRight(0.01);
+        var moved = false;
+        if (server.movement.held.contains(.w)) {
+            server.camera.moveForward(0.01);
+            moved = true;
+        }
+        if (server.movement.held.contains(.s)) {
+            server.camera.moveForward(-0.01);
+            moved = true;
+        }
+        if (server.movement.held.contains(.a)) {
+            server.camera.moveRight(-0.01);
+            moved = true;
+        }
+        if (server.movement.held.contains(.d)) {
+            server.camera.moveRight(0.01);
+            moved = true;
+        }
 
-        if (server.movement.held.contains(.i)) server.camera.pitch += 0.01;
-        if (server.movement.held.contains(.k)) server.camera.pitch -= 0.01;
-        if (server.movement.held.contains(.j)) server.camera.yaw -= 0.01;
-        if (server.movement.held.contains(.l)) server.camera.yaw += 0.01;
+        if (server.movement.held.contains(.i)) {
+            server.camera.lookUp(0.01);
+            moved = true;
+        }
+        if (server.movement.held.contains(.k)) {
+            server.camera.lookUp(-0.01);
+            moved = true;
+        }
+        if (server.movement.held.contains(.j)) {
+            server.camera.lookRight(-0.01);
+            moved = true;
+        }
+        if (server.movement.held.contains(.l)) {
+            server.camera.lookRight(0.01);
+            moved = true;
+        }
+
+        if (moved) {
+            server.updateState(timeMsec());
+        }
 
         // End of movement
 
@@ -315,9 +432,15 @@ const Output = struct {
         gl.glEnable(gl.GL_BLEND);
         gl.glBlendFunc(gl.GL_SRC_ALPHA, gl.GL_ONE_MINUS_SRC_ALPHA);
 
+        const timespec = std.posix.clock_gettime(std.posix.CLOCK.MONOTONIC) catch unreachable;
+
         var it = server.toplevels.iterator(.forward);
         while (it.next()) |tl| {
-            const texture = tl.xdg_toplevel.base.surface.getTexture() orelse continue;
+            defer tl.xdg_toplevel.base.surface.sendFrameDone(&timespec);
+
+            const model = mat4Model(tl.position);
+
+            const texture = tl.xdg_toplevel.base.surface.getTexture() orelse unreachable;
 
             const wlr_gles2 = @cImport({
                 @cInclude("wlr/render/gles2.h");
@@ -326,19 +449,9 @@ const Output = struct {
             var attribs: wlr_gles2.struct_wlr_gles2_texture_attribs = undefined;
             wlr_gles2.wlr_gles2_texture_get_attribs(@ptrCast(@alignCast(@constCast(texture))), &attribs);
 
-            const model = mat4Model(tl.position);
-
             const view = server.camera.getViewMatrix();
 
             const projection = mat4Perspective(std.math.pi / 2.0, 1.0, 0.1, 100.0);
-
-            const xyzw_position = [4]f32{ tl.position.x, tl.position.y, tl.position.z, 1.0 };
-            const modeled = mat4VecMul(model, xyzw_position);
-            const projected = mat4VecMul(projection, modeled);
-            std.log.info("camera: {any}", .{server.camera});
-            std.log.info("normal: {any}", .{xyzw_position});
-            std.log.info("modeled: {any}", .{modeled});
-            std.log.info("projected: {any}", .{projected});
 
             shader_program.renderTexturedQuad(attribs.tex, model, view, projection);
         }
@@ -422,7 +535,7 @@ const Keyboard = struct {
         const keyboard = try gpa.create(Keyboard);
         errdefer gpa.destroy(keyboard);
         keyboard.* = .{ .server = server, .device = device };
-        const context = xkb.Context.new(.no_flags) orelse return error.ContextFailed;
+        const context = xkb.Context.new(.no_flags) orelse unreachable;
         defer context.unref();
         const keymap = xkb.Keymap.newFromNames(context, null, .no_flags) orelse return error.KeymapFailed;
         defer keymap.unref();
@@ -615,9 +728,9 @@ const ShaderProgram = struct {
 
         const tex_loc = gl.glGetUniformLocation(self.program, "texture");
 
-        gl.glUniformMatrix4fv(model2world_loc, 1, gl.GL_TRUE, &model);
-        gl.glUniformMatrix4fv(world2camera_loc, 1, gl.GL_TRUE, &view);
-        gl.glUniformMatrix4fv(camera2clip_loc, 1, gl.GL_TRUE, &projection);
+        gl.glUniformMatrix4fv(model2world_loc, 1, gl.GL_TRUE, &model.data);
+        gl.glUniformMatrix4fv(world2camera_loc, 1, gl.GL_TRUE, &view.data);
+        gl.glUniformMatrix4fv(camera2clip_loc, 1, gl.GL_TRUE, &projection.data);
 
         gl.glActiveTexture(gl.GL_TEXTURE0);
         gl.glBindTexture(gl.GL_TEXTURE_2D, texture);
@@ -653,12 +766,12 @@ fn mat4Model(c: BillboardCoord) Mat4 {
     const y = c.y;
     const z = c.z;
 
-    return [_]f32{
+    return Mat4.fromArray([_]f32{
         cos * scale,  0.0,   scale * sin, x,
         0.0,          scale, 0.0,         y,
         -scale * sin, 0.0,   scale * cos, z,
         0.0,          0.0,   0.0,         1.0,
-    };
+    });
 }
 
 fn mat4Perspective(fov_radians: f32, aspect: f32, near: f32, far: f32) Mat4 {
@@ -679,12 +792,12 @@ fn mat4Perspective(fov_radians: f32, aspect: f32, near: f32, far: f32) Mat4 {
     //     0.0,        0.0, 0.0, 1.0,
     // };
 
-    return [_]f32{
+    return Mat4.fromArray([_]f32{
         f / aspect, 0.0, 0.0,             0.0,
         0.0,        f,   0.0,             0.0,
         0.0,        0.0, far * range_inv, -near * far * range_inv,
         0.0,        0.0, 1.0,             0.0,
-    };
+    });
 }
 
 const mat4_identity: Mat4 = [_]f32{
@@ -700,33 +813,19 @@ const BillboardCoord = struct {
     z: f32,
     yaw: f32,
     scale: f32,
-};
 
-fn mat4VecMul(mat: Mat4, vec: Vec4) Vec4 {
-    return [4]f32{
-        mat[0] * vec[0] +
-            mat[1] * vec[1] +
-            mat[2] * vec[2] +
-            mat[3] * vec[3],
-        mat[4] * vec[0] +
-            mat[5] * vec[1] +
-            mat[6] * vec[2] +
-            mat[7] * vec[3],
-        mat[8] * vec[0] +
-            mat[9] * vec[1] +
-            mat[10] * vec[2] +
-            mat[11] * vec[3],
-        mat[12] * vec[0] +
-            mat[13] * vec[1] +
-            mat[14] * vec[2] +
-            mat[15] * vec[3],
-    };
-}
+    pub fn plane(self: @This()) Plane {
+        return .{
+            .origin = Vec4.fromArray([_]f32{ self.x, self.y, self.z, 1.0 }),
+            .normal = Vec4.xyz1(@sin(self.yaw), 0.0, @cos(self.yaw)),
+        };
+    }
+};
 
 const Camera = struct {
     x: f32 = 0.0,
     y: f32 = 0.0,
-    z: f32 = -3.0,
+    z: f32 = -1.0,
     yaw: f32 = 0.0,
     pitch: f32 = 0.0,
 
@@ -738,42 +837,37 @@ const Camera = struct {
 
         // Build camera matrix (camera to world), then invert it
         // Yaw rotation (around Y)
-        const yaw_rot = [_]f32{
+        const yaw_rot = Mat4.fromArray([_]f32{
             cos_yaw,  0.0, sin_yaw, 0.0,
             0.0,      1.0, 0.0,     0.0,
             -sin_yaw, 0.0, cos_yaw, 0.0,
             0.0,      0.0, 0.0,     1.0,
-        };
+        });
 
         // Pitch rotation (around X)
-        const pitch_rot = [_]f32{
+        const pitch_rot = Mat4.fromArray([_]f32{
             1.0, 0.0,       0.0,        0.0,
             0.0, cos_pitch, -sin_pitch, 0.0,
             0.0, sin_pitch, cos_pitch,  0.0,
             0.0, 0.0,       0.0,        1.0,
-        };
+        });
 
         // Multiply: pitch * yaw
-        const rot = mat4Mul(yaw_rot, pitch_rot);
+        const rot = yaw_rot.matMul(pitch_rot);
 
         // Transpose rotation (invert it)
-        const rot_inv = [_]f32{
-            rot[0], rot[4], rot[8],  0.0,
-            rot[1], rot[5], rot[9],  0.0,
-            rot[2], rot[6], rot[10], 0.0,
-            0.0,    0.0,    0.0,     1.0,
-        };
+        const rot_inv = rot.transpose();
 
         // Translation (negate position)
-        const trans = [_]f32{
+        const trans = Mat4.fromArray([_]f32{
             1.0, 0.0, 0.0, -self.x,
             0.0, 1.0, 0.0, -self.y,
             0.0, 0.0, 1.0, -self.z,
             0.0, 0.0, 0.0, 1.0,
-        };
+        });
 
         // View = rotation_inv * translation
-        return mat4Mul(rot_inv, trans);
+        return rot_inv.matMul(trans);
     }
 
     fn moveForward(self: *Camera, amount: f32) void {
@@ -785,22 +879,61 @@ const Camera = struct {
         self.x += @cos(self.yaw) * amount;
         self.z -= @sin(self.yaw) * amount;
     }
+
+    fn lookUp(self: *Camera, amount: f32) void {
+        self.pitch += amount;
+    }
+
+    fn lookRight(self: *Camera, amount: f32) void {
+        self.yaw += amount;
+    }
+
+    fn rayTowards(self: *Camera, x: f32, y: f32) Ray {
+        const view = self.getViewMatrix();
+
+        const direction = Vec4.fromArray([_]f32{ x, y, 1.0, 0.0 });
+
+        const origin = Vec4.fromArray([_]f32{ self.x, self.y, self.z, 1 });
+
+        const inverse_view = view.homogeneousInverse();
+
+        return .{
+            .origin = origin,
+            .direction = inverse_view.vecMul(direction),
+        };
+    }
 };
 
-fn mat4Mul(a: Mat4, b: Mat4) Mat4 {
-    var result: Mat4 = undefined;
-    var i: usize = 0;
-    while (i < 4) : (i += 1) {
-        var j: usize = 0;
-        while (j < 4) : (j += 1) {
-            result[i * 4 + j] =
-                a[i * 4 + 0] * b[0 * 4 + j] +
-                a[i * 4 + 1] * b[1 * 4 + j] +
-                a[i * 4 + 2] * b[2 * 4 + j] +
-                a[i * 4 + 3] * b[3 * 4 + j];
-        }
+const Ray = struct {
+    origin: Vec4,
+    direction: Vec4,
+};
+
+const Plane = struct {
+    origin: Vec4,
+    normal: Vec4,
+};
+
+fn intersectRayPlane(r: Ray, p: Plane) ?f32 {
+    // Equations
+
+    // Plane: (v - p.origin) * p.normal = 0
+    // ray: v = r.origin + r.direction * t = 0
+
+    // (r.origin + r.direction * t - p.origin) * p.normal = 0
+    //
+    // t * (r.direction * p.normal) = (p.origin - r.origin) * p.normal
+    //
+    // t = (p.origin - r.origin) * p.normal / r.direction * p.normal
+
+    const num = (p.origin.sub(r.origin)).scalarProd(p.normal);
+    const denum = r.direction.scalarProd(p.normal);
+
+    if (@abs(denum) < 1e-6) {
+        return null;
     }
-    return result;
+
+    return num / denum;
 }
 
 const MovementKey = enum {
@@ -818,3 +951,14 @@ const MovementKey = enum {
 const Movement = struct {
     held: std.EnumSet(MovementKey),
 };
+
+const Pointer = struct {
+    x: f32 = 0.0,
+    y: f32 = 0.0,
+};
+
+fn timeMsec() u32 {
+    const ts = std.posix.clock_gettime(std.posix.CLOCK.MONOTONIC) catch unreachable;
+    const time_msec: u32 = @intCast(@mod(ts.sec * 1000 + @divTrunc(ts.nsec, 1_000_000), std.math.maxInt(u32)));
+    return time_msec;
+}
