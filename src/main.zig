@@ -2,12 +2,21 @@ const std = @import("std");
 const posix = std.posix;
 const gpa = std.heap.c_allocator;
 
-const arrays = @import("./arrays.zig");
-const Mat4 = arrays.Mat4;
-const Vec4 = arrays.Vec4;
 const wl = @import("wayland").server.wl;
 const wlr = @import("wlroots");
 const xkb = @import("xkbcommon");
+
+const arrays = @import("./arrays.zig");
+const Mat4 = arrays.Mat4;
+const Vec4 = arrays.Vec4;
+const shapes = @import("./shapes.zig");
+const Plane = shapes.Plane;
+const Ray = shapes.Ray;
+const Rect = shapes.Rect;
+
+const wlr_gles2 = @cImport({
+    @cInclude("wlr/render/gles2.h");
+});
 
 const gl = @cImport({
     @cInclude("GLES2/gl2.h");
@@ -22,8 +31,21 @@ const drm = @cImport({
     @cInclude("drm/drm_fourcc.h");
 });
 
+const linux = @cImport({
+    @cInclude("linux/input-event-codes.h");
+});
+
+// distance per pixel
+const dpp = 0.001;
+
+const hover_distance = 0.05;
+
 // Define GL_BGRA_EXT if not available
 const GL_BGRA_EXT: c_uint = 0x80E1;
+
+pub fn float(x: c_int) f32 {
+    return @floatFromInt(x);
+}
 
 pub fn main() anyerror!void {
     // wlr.log.init(.debug, null);
@@ -51,6 +73,28 @@ pub fn main() anyerror!void {
     server.wl_server.run();
 }
 
+const FpsCounter = struct {
+    frame_count: u32 = 0,
+    last_time: i64 = 0,
+
+    fn tick(self: *FpsCounter) void {
+        self.frame_count += 1;
+        const now = std.time.milliTimestamp();
+
+        if (now - self.last_time >= 1000) {
+            std.log.info("FPS: {}", .{self.frame_count});
+
+            self.frame_count = 0;
+            self.last_time = now;
+
+            const server: *Server = @fieldParentPtr("fps_counter", self);
+            _ = server; // autofix
+
+            // std.log.info("state: {}", .{server.cursor_mode});
+        }
+    }
+};
+
 const Server = struct {
     wl_server: *wl.Server,
     backend: *wlr.Backend,
@@ -61,7 +105,6 @@ const Server = struct {
     xdg_shell: *wlr.XdgShell,
     new_xdg_toplevel: wl.Listener(*wlr.XdgToplevel) = .init(newXdgToplevel),
     new_xdg_popup: wl.Listener(*wlr.XdgPopup) = .init(newXdgPopup),
-    toplevels: wl.list.Head(Toplevel, .link) = undefined,
     seat: *wlr.Seat,
     new_input: wl.Listener(*wlr.InputDevice) = .init(newInput),
     request_set_cursor: wl.Listener(*wlr.Seat.event.RequestSetCursor) = .init(requestSetCursor),
@@ -74,14 +117,39 @@ const Server = struct {
     cursor_button: wl.Listener(*wlr.Pointer.event.Button) = .init(cursorButton),
     cursor_axis: wl.Listener(*wlr.Pointer.event.Axis) = .init(cursorAxis),
     cursor_frame: wl.Listener(*wlr.Cursor) = .init(cursorFrame),
-    cursor_mode: enum { passthrough, move, resize } = .passthrough,
+
+    // My stuff
+
+    cursor_mode: union(enum) {
+        passthrough,
+
+        focused: struct {
+            active: *Window,
+        },
+        move: struct {
+            window: *Window,
+            anchor_x: f32,
+            anchor_y: f32,
+        },
+        resize: struct {
+            window: *Window,
+            edges: wlr.Edges,
+            anchor_x: f32,
+            anchor_y: f32,
+        },
+    } = .passthrough,
+
+    fps_counter: FpsCounter = .{},
+
+    windows: wl.list.Head(Window, .link),
 
     shader_program: ?ShaderProgram = null,
 
-    active: ?*Toplevel = null,
-
     camera: Camera = .{},
-    movement: Movement = .{ .held = .{} },
+    keyboard_mode: union(enum) {
+        normal,
+        movement: std.EnumSet(MovementKey),
+    } = .{ .movement = .{} },
     pointer: Pointer = .{},
 
     fn init(server: *Server) !void {
@@ -96,10 +164,12 @@ const Server = struct {
             .renderer = renderer,
             .allocator = try wlr.Allocator.autocreate(backend, renderer),
             .output_layout = output_layout,
-            .xdg_shell = try wlr.XdgShell.create(wl_server, 2),
+            .xdg_shell = try wlr.XdgShell.create(wl_server, 3),
             .seat = try wlr.Seat.create(wl_server, "default"),
             .cursor = try wlr.Cursor.create(),
             .cursor_mgr = try wlr.XcursorManager.create(null, 24),
+
+            .windows = undefined,
         };
 
         try server.renderer.initServer(wl_server);
@@ -109,7 +179,9 @@ const Server = struct {
         server.backend.events.new_output.add(&server.new_output);
         server.xdg_shell.events.new_toplevel.add(&server.new_xdg_toplevel);
         server.xdg_shell.events.new_popup.add(&server.new_xdg_popup);
-        server.toplevels.init();
+
+        server.windows.init();
+
         server.backend.events.new_input.add(&server.new_input);
         server.seat.events.request_set_cursor.add(&server.request_set_cursor);
         server.seat.events.request_set_selection.add(&server.request_set_selection);
@@ -160,37 +232,79 @@ const Server = struct {
     }
 
     fn newXdgToplevel(listener: *wl.Listener(*wlr.XdgToplevel), xdg_toplevel: *wlr.XdgToplevel) void {
+        std.log.info("toplevel", .{});
         const server: *Server = @fieldParentPtr("new_xdg_toplevel", listener);
         const xdg_surface = xdg_toplevel.base;
-        const toplevel = gpa.create(Toplevel) catch {
-            std.log.err("failed to allocate new toplevel", .{});
+        const window = gpa.create(Window) catch {
+            std.log.err("failed to allocate new window", .{});
             return;
         };
 
-        toplevel.* = .{
+        window.* = .{
+            .link = undefined,
             .server = server,
-            .xdg_toplevel = xdg_toplevel,
-            .position = .{
-                .x = 0.5,
-                .y = 0.0,
-                .z = 1.0,
-                .yaw = 0.0,
-                .scale = 1.0,
+            .kind = .{
+                .toplevel = .{
+                    .base = xdg_toplevel,
+                    .pose = .{ .origin = .{
+                        .x = 0.0,
+                        .y = 0.0,
+                        .z = 0.1,
+                        .w = 1.0,
+                    }, .normal = .{
+                        .z = -1.0,
+                    } },
+                },
             },
         };
-        xdg_surface.surface.events.commit.add(&toplevel.commit);
-        xdg_surface.surface.events.map.add(&toplevel.map);
-        xdg_surface.surface.events.unmap.add(&toplevel.unmap);
-        xdg_toplevel.events.destroy.add(&toplevel.destroy);
-        xdg_toplevel.events.request_move.add(&toplevel.request_move);
-        xdg_toplevel.events.request_resize.add(&toplevel.request_resize);
+
+        window.link.init();
+
+        xdg_surface.surface.events.commit.add(&window.commit);
+        xdg_surface.surface.events.map.add(&window.map);
+        xdg_surface.surface.events.unmap.add(&window.unmap);
+        xdg_toplevel.events.destroy.add(&window.destroy);
+        xdg_toplevel.events.request_move.add(&window.kind.toplevel.request_move);
+        xdg_toplevel.events.request_resize.add(&window.kind.toplevel.request_resize);
+
+        // Store window pointer on the surface
+        xdg_toplevel.base.surface.data = @ptrCast(window);
     }
 
     fn newXdgPopup(listener: *wl.Listener(*wlr.XdgPopup), popup: *wlr.XdgPopup) void {
-        const server = @fieldParentPtr("new_xdg_popup", listener);
+        std.log.info("popup", .{});
+        const server: *Server = @fieldParentPtr("new_xdg_popup", listener);
+        const xdg_surface = popup.base;
+        const window = gpa.create(Window) catch {
+            std.log.err("failed to allocate new window", .{});
+            return;
+        };
 
-        popup.
-        
+        const parent_window: *Window = @ptrCast(@alignCast(popup.parent.?.data));
+        const parent_surface = parent_window.surface();
+        _ = parent_surface; // autofix
+
+        window.* = .{
+            .link = undefined,
+            .server = server,
+            .kind = .{
+                .popup = .{
+                    .base = popup,
+                },
+            },
+        };
+        window.link.init();
+
+        xdg_surface.surface.events.commit.add(&window.commit);
+        xdg_surface.surface.events.map.add(&window.map);
+        xdg_surface.surface.events.unmap.add(&window.unmap);
+
+        popup.events.destroy.add(&window.destroy);
+        // popup.events.request_move.add(&window.kind.toplevel.request_move);
+        // popup.events.request_resize.add(&window.kind.toplevel.request_resize);
+
+        // Store window pointer on the surface
+        popup.base.surface.data = @ptrCast(window);
     }
 
     fn newInput(listener: *wl.Listener(*wlr.InputDevice), device: *wlr.InputDevice) void {
@@ -225,102 +339,304 @@ const Server = struct {
 
     }
 
+    fn unfocusWindow(server: *@This()) void {
+        server.seat.pointerNotifyClearFocus();
+        server.seat.keyboardClearFocus();
+    }
+
+    fn focusWindow(server: *@This(), surface: *wlr.Surface, sx: f64, sy: f64) void {
+        server.seat.pointerNotifyEnter(surface, sx, sy);
+        server.seat.keyboardNotifyEnter(surface, &[_]u32{}, null);
+    }
+
     fn updateState(server: *@This(), time_msec: i64) void {
         const camera_ray = server.camera.rayTowards(server.pointer.x, server.pointer.y);
 
-        if (server.toplevelAt(camera_ray)) |r| {
-            const surface = r.window.xdg_toplevel.base.surface;
-            const sx = @as(f64, @floatCast(r.lx + 0.5)) * @as(f64, @floatFromInt(surface.current.width));
-            const sy = @as(f64, @floatCast(r.ly + 0.5)) * @as(f64, @floatFromInt(surface.current.height));
+        switch (server.cursor_mode) {
+            .focused => |*focused| {
+                if (server.windowAt(camera_ray)) |r| {
+                    const surface = r.window.surface();
+                    const sx = @as(f64, @floatCast(r.x + 0.5)) * @as(f64, @floatFromInt(surface.current.width));
+                    const sy = @as(f64, @floatCast(r.y + 0.5)) * @as(f64, @floatFromInt(surface.current.height));
 
-            std.log.info("window pos: {} {}", .{ sx, sy });
-
-            if (server.active) |old_active| {
-                if (old_active == r.window) {
-                    // Same window, just motion
-                    server.seat.pointerNotifyMotion(@intCast(time_msec), sx, sy);
+                    if (focused.active == r.window) {
+                        // Same window, just motion
+                        server.seat.pointerNotifyMotion(@intCast(time_msec), sx, sy);
+                    } else {
+                        // Different window - clear focus first, then enter new
+                        server.unfocusWindow();
+                        server.focusWindow(surface, sx, sy);
+                        focused.active = r.window;
+                    }
                 } else {
-                    // Different window - clear focus first, then enter new
-                    server.seat.pointerNotifyClearFocus();
-                    server.seat.pointerNotifyEnter(r.window.xdg_toplevel.base.surface, sx, sy);
-                    server.active = r.window;
-                    // Also set keyboard focus
-                    // server.seat.keyboardNotifyEnter(r.window.xdg_toplevel.base.surface, null, 0);
+                    // we leave the window
+                    server.unfocusWindow();
+                    server.cursor_mode = .passthrough;
                 }
-            } else {
-                // No previous focus
-                server.active = r.window;
-                server.seat.pointerNotifyEnter(r.window.xdg_toplevel.base.surface, sx, sy);
-                // server.seat.keyboardNotifyEnter(r.window.xdg_toplevel.base.surface, null, 0);
-            }
-        } else {
-            if (server.active != null) {
-                server.seat.pointerNotifyClearFocus();
-                server.active = null;
-            }
+                server.seat.pointerNotifyFrame();
+            },
+            .passthrough => {
+                if (server.windowAt(camera_ray)) |r| {
+                    const surface = r.window.surface();
+                    const sx = @as(f64, @floatCast(r.x + 0.5)) * @as(f64, @floatFromInt(surface.current.width));
+                    const sy = @as(f64, @floatCast(r.y + 0.5)) * @as(f64, @floatFromInt(surface.current.height));
+
+                    server.cursor_mode = .{ .focused = .{ .active = r.window } };
+                    server.focusWindow(surface, sx, sy);
+                    server.seat.pointerNotifyFrame();
+                }
+            },
+            .move => |move| {
+                const rect = move.window.rect();
+
+                const w2m = rect.world2Model();
+                const m2w = rect.model2World();
+
+                const ray = server.camera.rayTowards(server.pointer.x, server.pointer.y);
+
+                if (ray.intersectRayPlane(rect.plane)) |t| {
+                    const intersect = ray.origin.plus(ray.direction.scale(t));
+                    const model_intersect = w2m.vecMul(intersect);
+                    const model_new_center = model_intersect.sub(.{
+                        .x = move.anchor_x,
+                        .y = move.anchor_y,
+                    });
+                    const world_new_center = m2w.vecMul(model_new_center);
+                    move.window.kind.toplevel.pose.origin = world_new_center;
+                }
+            },
+            .resize => |resize| {
+                const rect = resize.window.rect();
+
+                const w2m = rect.world2Model();
+
+                const ray = server.camera.rayTowards(server.pointer.x, server.pointer.y);
+
+                if (ray.intersectRayPlane(rect.plane)) |t| {
+                    const intersect = ray.origin.plus(ray.direction.scale(t));
+                    const model_intersect = w2m.vecMul(intersect);
+                    const model_edge = model_intersect.sub(.{ .x = resize.anchor_x, .y = resize.anchor_y });
+
+                    std.log.info("edge: {}", .{model_edge});
+
+                    var width = resize.window.kind.toplevel.base.base.geometry.width;
+                    var height = resize.window.kind.toplevel.base.base.geometry.height;
+
+                    if (resize.edges.left or resize.edges.right) {
+                        // resize.anchor_x = -0.5;
+                        const width_factor = model_intersect.x / resize.anchor_x;
+
+                        width = @intFromFloat(width_factor * float(resize.window.kind.toplevel.base.base.geometry.width));
+                    }
+
+                    if (resize.edges.top or resize.edges.bottom) {
+                        // resize.anchor_x = -0.5;
+                        const height_factor = model_intersect.y / resize.anchor_y;
+
+                        height = @intFromFloat(height_factor * float(resize.window.kind.toplevel.base.base.geometry.height));
+                    }
+
+                    // const ret = resize.window.kind.toplevel.base.setSize(int_width, resize.window.kind.toplevel.base.current.height);
+                    std.log.info("resizing {} {}", .{ width, height });
+                    if (width != resize.window.kind.toplevel.base.base.geometry.width or
+                        height != resize.window.kind.toplevel.base.base.geometry.height)
+                    {
+                        const ret = resize.window.kind.toplevel.base.setSize(
+                            @max(width, 0),
+                            @max(height, 0),
+                        );
+                        _ = ret; // autofix}
+                    }
+                }
+            },
+        }
+    }
+
+    const OrderEntry = struct {
+        window: *Window,
+        dist: f32,
+        fn lessThan(_: void, a: @This(), b: @This()) bool {
+            return a.dist > b.dist; // Descending = far to near
+        }
+    };
+
+    fn windowsInOrder(server: *Server) std.ArrayList(OrderEntry) {
+        // Collect windows and their distances
+
+        const c = server.camera;
+        var windows_to_render: std.ArrayList(OrderEntry) = std.ArrayList(OrderEntry).initCapacity(gpa, server.windows.length()) catch @panic("TODO");
+
+        var it = server.windows.iterator(.forward);
+        while (it.next()) |tl| {
+            const rect = tl.rect();
+            // Vector from plane origin to camera
+            const to_cam = Vec4{
+                .x = c.origin.x - rect.plane.origin.x,
+                .y = c.origin.y - rect.plane.origin.y,
+                .z = c.origin.z - rect.plane.origin.z,
+                .w = 0,
+            };
+
+            // Signed distance = dot product with plane normal
+            // Positive = camera is in front of plane
+            // Negative = camera is behind plane
+            const dist = to_cam.scalarProd(rect.plane.normal.normalize());
+
+            // const dist = shapes.pointRectDistance(c.origin, .{
+            //     .height = tl.worldHeight(),
+            //     .width = tl.worldWidth(),
+            //     .plane = tl.pose,
+            // });
+
+            // std.log.info("dist: {}", .{dist});
+            windows_to_render.appendAssumeCapacity(.{ .window = tl, .dist = dist });
         }
 
-        server.seat.pointerNotifyFrame();
+        // Sort back-to-front (farthest first)
+        std.mem.sort(OrderEntry, windows_to_render.items, {}, OrderEntry.lessThan);
+        return windows_to_render;
     }
 
     fn cursorMotionAbsolute(listener: *wl.Listener(*wlr.Pointer.event.MotionAbsolute), event: *wlr.Pointer.event.MotionAbsolute) void {
         const server: *Server = @fieldParentPtr("cursor_motion_absolute", listener);
+
         server.cursor.warpAbsolute(event.device, event.x, event.y);
         server.pointer.x = @floatCast(event.x * 2.0 - 1.0);
         server.pointer.y = @floatCast(event.y * 2.0 - 1.0);
         server.updateState(timeMsec());
     }
-    fn processCursorMotion(_: *Server, _: u32) void {}
+
     fn cursorButton(listener: *wl.Listener(*wlr.Pointer.event.Button), event: *wlr.Pointer.event.Button) void {
         const server: *Server = @fieldParentPtr("cursor_button", listener);
 
-        // Forward button event to the focused surface
-        _ = server.seat.pointerNotifyButton(event.time_msec, event.button, event.state);
+        switch (server.cursor_mode) {
+            .focused => {
+                // Forward button event to the focused surface
+                _ = server.seat.pointerNotifyButton(event.time_msec, event.button, event.state);
 
-        // Frame event to commit the button press/release
-        server.seat.pointerNotifyFrame();
+                // Frame event to commit the button press/release
+                server.seat.pointerNotifyFrame();
+            },
+            .passthrough => {},
+            .move => |move| {
+                _ = move; // autofix
+                if (event.button == linux.BTN_LEFT) {
+                    switch (event.state) {
+                        .released => {
+                            server.cursor_mode = .passthrough;
+                            server.updateState(timeMsec());
+                        },
+                        else => {
+                            @panic("what?");
+                        },
+                    }
+                }
+            },
+            .resize => |resize| {
+                _ = resize; // autofix
+                if (event.button == linux.BTN_LEFT) {
+                    switch (event.state) {
+                        .released => {
+                            // _ = resize.window.kind.toplevel.base.base.scheduleConfigure();
+
+                            server.cursor_mode = .passthrough;
+
+                            // _ = resize.window.kind.toplevel.base.setResizing(false);
+                            server.updateState(timeMsec());
+                        },
+                        else => {
+                            @panic("weird event");
+                        },
+                    }
+                }
+            },
+        }
     }
+
     fn cursorAxis(listener: *wl.Listener(*wlr.Pointer.event.Axis), event: *wlr.Pointer.event.Axis) void {
         const server: *Server = @fieldParentPtr("cursor_axis", listener);
         server.seat.pointerNotifyAxis(event.time_msec, event.orientation, event.delta, event.delta_discrete, event.source, event.relative_direction);
     }
+
     fn cursorFrame(listener: *wl.Listener(*wlr.Cursor), _: *wlr.Cursor) void {
-        std.log.info("cursorFrame", .{});
         const server: *Server = @fieldParentPtr("cursor_frame", listener);
         server.seat.pointerNotifyFrame();
     }
-    fn handleKeybind(server: *Server, key: xkb.Keysym) bool {
-        switch (@intFromEnum(key)) {
-            xkb.Keysym.Escape => server.wl_server.terminate(),
-            else => return false,
-        }
-        return true;
-    }
 
-    fn toplevelAt(server: *Server, ray: Ray) ?struct { window: *Toplevel, lx: f32, ly: f32 } {
-        var it = server.toplevels.iterator(.forward);
+    fn windowAt(server: *Server, ray: Ray) ?struct { window: *Window, x: f32, y: f32 } {
+        var result: ?struct { window: *Window, res: shapes.HitResult } = null;
+
+        var it = server.windows.iterator(.forward);
+
         while (it.next()) |tl| {
-            const model = mat4Model(tl.position);
+            const rect = tl.rect();
+            const world_to_model = rect.world2Model();
+            _ = world_to_model; // autofix
 
-            const plane = tl.position.plane();
-
-            if (intersectRayPlane(ray, plane)) |t| {
-                if (t > 0) {
-                    const point = ray.origin.plus(ray.direction.scale(t));
-
-                    const model_inv = model.homogeneousInverse();
-                    const model_point = model_inv.vecMul(point);
-
-                    if (@abs(model_point.x) < 0.5 and @abs(model_point.y) < 0.5)
-                        return .{
-                            .window = tl,
-                            .lx = model_point.x,
-                            .ly = model_point.y,
-                        };
+            if (ray.intersectRayRect(rect)) |r| {
+                if (result) |old| {
+                    if (r.t < old.res.t) {
+                        result = .{ .window = tl, .res = r };
+                    }
+                } else {
+                    result = .{ .res = r, .window = tl };
                 }
             }
         }
-        return null;
+        if (result) |r| {
+            return .{
+                .window = r.window,
+                .x = r.res.model_x,
+                .y = r.res.model_y,
+            };
+        } else {
+            return null;
+        }
+    }
+
+    fn tick(server: *Server) void {
+        var moved = false;
+        switch (server.keyboard_mode) {
+            .movement => |s| {
+                if (s.contains(.w)) {
+                    server.camera.moveForward(0.01);
+                    moved = true;
+                }
+                if (s.contains(.s)) {
+                    server.camera.moveForward(-0.01);
+                    moved = true;
+                }
+                if (s.contains(.a)) {
+                    server.camera.moveRight(-0.01);
+                    moved = true;
+                }
+                if (s.contains(.d)) {
+                    server.camera.moveRight(0.01);
+                    moved = true;
+                }
+
+                if (s.contains(.i)) {
+                    server.camera.lookUp(0.01);
+                    moved = true;
+                }
+                if (s.contains(.k)) {
+                    server.camera.lookUp(-0.01);
+                    moved = true;
+                }
+                if (s.contains(.j)) {
+                    server.camera.lookRight(-0.01);
+                    moved = true;
+                }
+                if (s.contains(.l)) {
+                    server.camera.lookRight(0.01);
+                    moved = true;
+                }
+                if (moved) {
+                    server.updateState(timeMsec());
+                }
+            },
+            .normal => {},
+        }
     }
 };
 
@@ -347,51 +663,15 @@ const Output = struct {
 
         // Logging
 
-        std.log.info("active window: {}", .{server.active != null});
+        // std.log.info("active window: {}", .{server.active != null});
 
         // Movement
 
-        var moved = false;
-        if (server.movement.held.contains(.w)) {
-            server.camera.moveForward(0.01);
-            moved = true;
-        }
-        if (server.movement.held.contains(.s)) {
-            server.camera.moveForward(-0.01);
-            moved = true;
-        }
-        if (server.movement.held.contains(.a)) {
-            server.camera.moveRight(-0.01);
-            moved = true;
-        }
-        if (server.movement.held.contains(.d)) {
-            server.camera.moveRight(0.01);
-            moved = true;
-        }
-
-        if (server.movement.held.contains(.i)) {
-            server.camera.lookUp(0.01);
-            moved = true;
-        }
-        if (server.movement.held.contains(.k)) {
-            server.camera.lookUp(-0.01);
-            moved = true;
-        }
-        if (server.movement.held.contains(.j)) {
-            server.camera.lookRight(-0.01);
-            moved = true;
-        }
-        if (server.movement.held.contains(.l)) {
-            server.camera.lookRight(0.01);
-            moved = true;
-        }
-
-        if (moved) {
-            server.updateState(timeMsec());
-        }
+        server.tick();
 
         // End of movement
 
+        // Start of rendering stuff
         const DRM_FORMAT_MOD_INTEL_Y_TILED_CCS: u64 = 0x0100000000000004;
         var modifiers = [_]u64{DRM_FORMAT_MOD_INTEL_Y_TILED_CCS};
         const drm_format = wlr.DrmFormat{
@@ -432,28 +712,25 @@ const Output = struct {
         gl.glEnable(gl.GL_BLEND);
         gl.glBlendFunc(gl.GL_SRC_ALPHA, gl.GL_ONE_MINUS_SRC_ALPHA);
 
-        const timespec = std.posix.clock_gettime(std.posix.CLOCK.MONOTONIC) catch unreachable;
+        const view = server.camera.getViewMatrix();
 
-        var it = server.toplevels.iterator(.forward);
-        while (it.next()) |tl| {
-            defer tl.xdg_toplevel.base.surface.sendFrameDone(&timespec);
+        const projection = mat4Perspective(std.math.pi / 2.0, 1.0, 0.1, 100.0);
 
-            const model = mat4Model(tl.position);
+        var sorted_windows = server.windowsInOrder();
+        defer sorted_windows.deinit(gpa);
 
-            const texture = tl.xdg_toplevel.base.surface.getTexture() orelse unreachable;
+        for (sorted_windows.items) |entry| {
+            const tl = entry.window;
+            const rect = tl.rect();
+            const model_to_world = rect.model2World();
 
-            const wlr_gles2 = @cImport({
-                @cInclude("wlr/render/gles2.h");
-            });
-
-            var attribs: wlr_gles2.struct_wlr_gles2_texture_attribs = undefined;
-            wlr_gles2.wlr_gles2_texture_get_attribs(@ptrCast(@alignCast(@constCast(texture))), &attribs);
-
-            const view = server.camera.getViewMatrix();
-
-            const projection = mat4Perspective(std.math.pi / 2.0, 1.0, 0.1, 100.0);
-
-            shader_program.renderTexturedQuad(attribs.tex, model, view, projection);
+            output.renderSurface(
+                shader_program,
+                tl.surface(),
+                model_to_world,
+                view,
+                projection,
+            );
         }
 
         _ = pass.submit();
@@ -463,6 +740,79 @@ const Output = struct {
         state.setBuffer(buffer);
         if (!output.wlr_output.commitState(&state)) {
             std.log.err("COMMIT FAILED!", .{});
+        }
+
+        server.fps_counter.tick();
+    }
+
+    fn renderSubsurface(
+        self: *@This(),
+        shader_program: ShaderProgram,
+        subsurface: *wlr.Subsurface,
+        model: Mat4,
+        view: Mat4,
+        projection: Mat4,
+        when: *const std.os.linux.timespec,
+    ) void {
+        _ = self; // autofix
+
+        const parent_surface = subsurface.parent;
+        const surface = subsurface.surface;
+
+        defer subsurface.surface.sendFrameDone(when);
+        const texture = subsurface.surface.getTexture() orelse @panic("");
+        const offset_x = @as(f32, @floatFromInt(subsurface.current.x)) / @as(f32, @floatFromInt(parent_surface.current.width)) - 0.5;
+        const offset_y = @as(f32, @floatFromInt(subsurface.current.y)) / @as(f32, @floatFromInt(parent_surface.current.height)) - 0.5;
+
+        const scale_x = @as(f32, @floatFromInt(surface.current.width)) / @as(f32, @floatFromInt(parent_surface.current.width)) - 0.5;
+        const scale_y = @as(f32, @floatFromInt(surface.current.height)) / @as(f32, @floatFromInt(parent_surface.current.height)) - 0.5;
+
+        const pre_model = translateScaleXY(offset_x, offset_y, scale_x, scale_y);
+
+        var attribs: wlr_gles2.struct_wlr_gles2_texture_attribs = undefined;
+        wlr_gles2.wlr_gles2_texture_get_attribs(@ptrCast(@alignCast(@constCast(texture))), &attribs);
+
+        const complete_model = model.matMul(pre_model);
+
+        shader_program.renderTexturedQuad(attribs.tex, complete_model, view, projection);
+    }
+
+    fn renderSurface(self: *@This(), shader_program: ShaderProgram, surface: *wlr.Surface, model: Mat4, view: Mat4, projection: Mat4) void {
+        const ts = std.posix.clock_gettime(.MONOTONIC) catch @panic("");
+
+        // Under
+        var under_it = surface.current.subsurfaces_below.iterator(.reverse);
+        while (under_it.next()) |st| {
+            const subsurface: *wlr.Subsurface = @fieldParentPtr("current", st);
+            self.renderSubsurface(
+                shader_program,
+                subsurface,
+                model,
+                view,
+                projection,
+                &ts,
+            );
+        }
+
+        const texture = surface.getTexture() orelse @panic("");
+
+        var attribs: wlr_gles2.struct_wlr_gles2_texture_attribs = undefined;
+        wlr_gles2.wlr_gles2_texture_get_attribs(@ptrCast(@alignCast(@constCast(texture))), &attribs);
+        shader_program.renderTexturedQuad(attribs.tex, model, view, projection);
+        surface.sendFrameDone(&ts);
+
+        // Under
+        var over_it = surface.current.subsurfaces_above.iterator(.forward);
+        while (over_it.next()) |st| {
+            const subsurface: *wlr.Subsurface = @fieldParentPtr("current", st);
+            self.renderSubsurface(
+                shader_program,
+                subsurface,
+                model,
+                view,
+                projection,
+                &ts,
+            );
         }
     }
 
@@ -480,47 +830,231 @@ const Output = struct {
     }
 };
 
-const Toplevel = struct {
+const Window = struct {
+    const ToplevelKind = struct {
+        base: *wlr.XdgToplevel,
+        request_move: wl.Listener(*wlr.XdgToplevel.event.Move) = .init(handleRequestMove),
+        request_resize: wl.Listener(*wlr.XdgToplevel.event.Resize) = .init(handleRequestResize),
+        pose: Plane,
+
+        fn window(kind: *@This()) *Window {
+            return @fieldParentPtr("kind", kind);
+        }
+    };
+
     server: *Server,
-    link: wl.list.Link = undefined,
-    xdg_toplevel: *wlr.XdgToplevel,
+    link: wl.list.Link,
+    kind: union(enum) {
+        toplevel: ToplevelKind,
+        popup: struct {
+            base: *wlr.XdgPopup,
+        },
+    },
     commit: wl.Listener(*wlr.Surface) = .init(handleCommit),
     map: wl.Listener(void) = .init(handleMap),
     unmap: wl.Listener(void) = .init(handleUnmap),
     destroy: wl.Listener(void) = .init(handleDestroy),
-    request_move: wl.Listener(*wlr.XdgToplevel.event.Move) = .init(handleRequestMove),
-    request_resize: wl.Listener(*wlr.XdgToplevel.event.Resize) = .init(handleRequestResize),
-
-    position: BillboardCoord,
 
     fn handleCommit(listener: *wl.Listener(*wlr.Surface), _: *wlr.Surface) void {
-        const toplevel: *Toplevel = @fieldParentPtr("commit", listener);
-        if (toplevel.xdg_toplevel.base.initial_commit) _ = toplevel.xdg_toplevel.setSize(0, 0);
+        const window: *Window = @fieldParentPtr("commit", listener);
+        switch (window.kind) {
+            .toplevel => |tl| {
+                if (tl.base.base.initial_commit) {
+                    _ = tl.base.setSize(0, 0);
+                }
+            },
+            .popup => |p| {
+                if (p.base.base.initial_commit) {
+                    _ = p.base.base.scheduleConfigure();
+                }
+            },
+        }
     }
 
     fn handleMap(listener: *wl.Listener(void)) void {
-        const toplevel: *Toplevel = @fieldParentPtr("map", listener);
-        toplevel.server.toplevels.prepend(toplevel);
+        const window: *Window = @fieldParentPtr("map", listener);
+        // std.log.info("win: {}", .{window});
+        window.server.windows.append(window);
     }
 
     fn handleUnmap(listener: *wl.Listener(void)) void {
-        const toplevel: *Toplevel = @fieldParentPtr("unmap", listener);
-        toplevel.link.remove();
+        const window: *Window = @fieldParentPtr("unmap", listener);
+        window.link.remove();
     }
 
     fn handleDestroy(listener: *wl.Listener(void)) void {
-        const toplevel: *Toplevel = @fieldParentPtr("destroy", listener);
-        toplevel.commit.link.remove();
-        toplevel.map.link.remove();
-        toplevel.unmap.link.remove();
-        toplevel.destroy.link.remove();
-        toplevel.request_move.link.remove();
-        toplevel.request_resize.link.remove();
-        gpa.destroy(toplevel);
+        const window: *Window = @fieldParentPtr("destroy", listener);
+        window.commit.link.remove();
+        window.map.link.remove();
+        window.unmap.link.remove();
+        window.destroy.link.remove();
+
+        switch (window.kind) {
+            .toplevel => |*tl| {
+                tl.request_move.link.remove();
+                tl.request_resize.link.remove();
+            },
+            .popup => {},
+        }
+
+        gpa.destroy(window);
     }
 
-    fn handleRequestMove(_: *wl.Listener(*wlr.XdgToplevel.event.Move), _: *wlr.XdgToplevel.event.Move) void {}
-    fn handleRequestResize(_: *wl.Listener(*wlr.XdgToplevel.event.Resize), _: *wlr.XdgToplevel.event.Resize) void {}
+    fn handleRequestMove(listener: *wl.Listener(*wlr.XdgToplevel.event.Move), move: *wlr.XdgToplevel.event.Move) void {
+        std.log.info("move", .{});
+        const kind: *Window.ToplevelKind = @fieldParentPtr("request_move", listener);
+
+        const window: *Window = @ptrCast(@alignCast(kind.base.base.surface.data));
+
+        const server = window.server;
+
+        if (!server.seat.validatePointerGrabSerial(null, move.serial)) {
+            return;
+        }
+
+        const ray = server.camera.rayTowards(server.pointer.x, server.pointer.y);
+        const win_rect = window.rect();
+
+        if (ray.intersectRayRect(win_rect)) |result| {
+            std.log.info("thing: {}", .{.{
+                .anchor_x = result.model_x,
+                .anchor_y = result.model_y,
+            }});
+
+            switch (server.cursor_mode) {
+                .focused => {
+                    server.seat.pointerClearFocus();
+                },
+                else => {},
+            }
+            server.cursor_mode = .{
+                .move = .{
+                    .window = window,
+                    .anchor_x = result.model_x,
+                    .anchor_y = result.model_y,
+                },
+            };
+        } else {
+            @panic("impossible?");
+        }
+    }
+    fn handleRequestResize(listener: *wl.Listener(*wlr.XdgToplevel.event.Resize), event: *wlr.XdgToplevel.event.Resize) void {
+        const kind: *ToplevelKind = @fieldParentPtr("request_resize", listener);
+        const window: *Window = @ptrCast(@alignCast(kind.base.base.surface.data));
+        const server = window.server;
+
+        if (!server.seat.validatePointerGrabSerial(null, event.serial)) {
+            return;
+        }
+
+        const ray = server.camera.rayTowards(server.pointer.x, server.pointer.y);
+        const win_rect = window.rect();
+
+        if (Ray.intersectRayRect(ray, win_rect)) |result| {
+            std.log.info("thing: {}", .{.{
+                .anchor_x = result.model_x,
+                .anchor_y = result.model_y,
+            }});
+
+            switch (server.cursor_mode) {
+                .focused => {
+                    server.seat.pointerClearFocus();
+                },
+                else => {},
+            }
+
+            server.cursor_mode = .{
+                .resize = .{
+                    .window = window,
+                    .edges = event.edges,
+                    .anchor_x = result.model_x,
+                    .anchor_y = result.model_y,
+                },
+            };
+
+            _ = window.kind.toplevel.base.setResizing(true);
+        } else {
+            @panic("this is weird");
+        }
+    }
+
+    fn worldHeight(window: *Window) f32 {
+        return float(window.surface().current.height) * dpp;
+    }
+
+    fn worldWidth(window: *Window) f32 {
+        return float(window.surface().current.width) * dpp;
+    }
+
+    fn surface(window: *Window) *wlr.Surface {
+        switch (window.kind) {
+            .toplevel => |tl| return tl.base.base.surface,
+            .popup => |p| return p.base.base.surface,
+        }
+
+        @panic("TODO");
+    }
+
+    fn rect(window: *Window) Rect {
+        switch (window.kind) {
+            .toplevel => |tl| {
+                return .{
+                    .plane = tl.pose,
+                    .width = float(tl.base.base.geometry.width) * dpp,
+                    .height = float(tl.base.base.geometry.height) * dpp,
+                };
+            },
+            .popup => |popup| {
+                const parent: *Window = @ptrCast(@alignCast(popup.base.parent.?.data));
+                const parent_rect = parent.rect();
+                const parent_surface = popup.base.parent.?;
+                const g = popup.base.current.geometry;
+
+                const parent_w = float(parent_surface.current.width);
+                const parent_h = float(parent_surface.current.height);
+
+                const popup_surface = popup.base.base.surface;
+                const popup_w = float(popup_surface.current.width);
+                const popup_h = float(popup_surface.current.height);
+
+                // g.x, g.y = top-left corner in parent pixels
+                // Convert top-left to parent model space [-0.5, 0.5]
+                const top_left_model_x = float(g.x) / parent_w - 0.5;
+                const top_left_model_y = float(g.y) / parent_h - 0.5;
+
+                // Half popup size in parent model space (not popup model space!)
+                const half_w_in_parent_model = (popup_w / 2.0) / parent_w;
+                const half_h_in_parent_model = (popup_h / 2.0) / parent_h;
+
+                // Center = top-left + half size
+                const center_model_x = top_left_model_x + half_w_in_parent_model;
+                const center_model_y = top_left_model_y + half_h_in_parent_model;
+
+                const model_offset: Vec4 = .{
+                    .x = center_model_x,
+                    .y = center_model_y, // Flip Y
+                    .z = -hover_distance,
+                    .w = 1,
+                };
+
+                // Transform to world space
+                const parent_model2world = parent_rect.model2World();
+                const world_pos = parent_model2world.vecMul(model_offset);
+
+                // Move slightly in front
+                const final_pos = world_pos.plus(parent_rect.plane.normal.scale(-0.01));
+
+                return .{
+                    .plane = .{
+                        .normal = parent_rect.plane.normal,
+                        .origin = final_pos,
+                    },
+                    .width = popup_w * dpp,
+                    .height = popup_h * dpp,
+                };
+            },
+        }
+    }
 };
 
 const Keyboard = struct {
@@ -535,7 +1069,7 @@ const Keyboard = struct {
         const keyboard = try gpa.create(Keyboard);
         errdefer gpa.destroy(keyboard);
         keyboard.* = .{ .server = server, .device = device };
-        const context = xkb.Context.new(.no_flags) orelse unreachable;
+        const context = xkb.Context.new(.no_flags) orelse @panic("");
         defer context.unref();
         const keymap = xkb.Keymap.newFromNames(context, null, .no_flags) orelse return error.KeymapFailed;
         defer keymap.unref();
@@ -562,38 +1096,54 @@ const Keyboard = struct {
 
         const keycode = event.keycode + 8;
         const syms = wlr_keyboard.xkb_state.?.keyGetSyms(keycode);
-
         for (syms) |sym| {
-            const key_enum: ?MovementKey = switch (@intFromEnum(sym)) {
-                xkb.Keysym.w => .w,
-                xkb.Keysym.a => .a,
-                xkb.Keysym.s => .s,
-                xkb.Keysym.d => .d,
-                xkb.Keysym.i => .i,
-                xkb.Keysym.j => .j,
-                xkb.Keysym.k => .k,
-                xkb.Keysym.l => .l,
-                xkb.Keysym.Escape => blk: {
-                    if (event.state == .pressed) server.wl_server.terminate();
-                    break :blk null;
-                },
-                else => null,
-            };
+            switch (server.keyboard_mode) {
+                .movement => |*m| {
+                    std.log.info("in movement mode", .{});
+                    const key_enum: ?MovementKey = switch (@intFromEnum(sym)) {
+                        xkb.Keysym.w => .w,
+                        xkb.Keysym.a => .a,
+                        xkb.Keysym.s => .s,
+                        xkb.Keysym.d => .d,
+                        xkb.Keysym.i => .i,
+                        xkb.Keysym.j => .j,
+                        xkb.Keysym.k => .k,
+                        xkb.Keysym.l => .l,
+                        xkb.Keysym.Escape => if (event.state == .pressed) {
+                            std.log.info("switching to normal mode", .{});
+                            const state = keybindings.KeybindState.init(gpa, KEYBINDS) catch unreachable;
+                            _ = state; // autofix
+                            server.keyboard_mode = .normal;
+                            continue;
+                        } else null,
+                        else => null,
+                    };
 
-            if (key_enum) |k| {
-                // Update held key state
-                if (event.state == .pressed) {
-                    server.movement.held.insert(k);
-                } else {
-                    server.movement.held.remove(k);
-                }
-                return; // Don't forward movement keys to clients
+                    if (key_enum) |k| {
+                        // Update held key state
+                        if (event.state == .pressed) {
+                            m.insert(k);
+                        } else {
+                            m.remove(k);
+                        }
+                    }
+                },
+                .normal => {
+                    switch (@intFromEnum(sym)) {
+                        xkb.Keysym.Escape => if (event.state == .pressed) {
+                            std.log.info("switching to movement mode", .{});
+                            server.keyboard_mode = .{ .movement = .{} };
+                            continue;
+                        },
+                        else => {},
+                    }
+
+                    _ = server.seat.keyboardNotifyKey(event.time_msec, event.keycode, event.state);
+                },
             }
         }
 
-        // Forward unhandled keys to client
         server.seat.setKeyboard(wlr_keyboard);
-        server.seat.keyboardNotifyKey(event.time_msec, event.keycode, event.state);
     }
 
     fn handleDestroy(listener: *wl.Listener(*wlr.InputDevice), _: *wlr.InputDevice) void {
@@ -757,23 +1307,6 @@ const ShaderProgram = struct {
     }
 };
 
-fn mat4Model(c: BillboardCoord) Mat4 {
-    const cos = @cos(c.yaw);
-    const sin = @sin(c.yaw);
-
-    const scale = c.scale;
-    const x = c.x;
-    const y = c.y;
-    const z = c.z;
-
-    return Mat4.fromArray([_]f32{
-        cos * scale,  0.0,   scale * sin, x,
-        0.0,          scale, 0.0,         y,
-        -scale * sin, 0.0,   scale * cos, z,
-        0.0,          0.0,   0.0,         1.0,
-    });
-}
-
 fn mat4Perspective(fov_radians: f32, aspect: f32, near: f32, far: f32) Mat4 {
     const f = 1.0 / @tan(fov_radians / 2.0);
     const range_inv = 1.0 / (far - near);
@@ -820,12 +1353,31 @@ const BillboardCoord = struct {
             .normal = Vec4.xyz1(@sin(self.yaw), 0.0, @cos(self.yaw)),
         };
     }
+
+    fn modelMatrix(c: BillboardCoord) Mat4 {
+        const cos = @cos(c.yaw);
+        const sin = @sin(c.yaw);
+
+        const scale = c.scale;
+        const x = c.x;
+        const y = c.y;
+        const z = c.z;
+
+        return Mat4.fromArray([_]f32{
+            cos * scale,  0.0,   scale * sin, x,
+            0.0,          scale, 0.0,         y,
+            -scale * sin, 0.0,   scale * cos, z,
+            0.0,          0.0,   0.0,         1.0,
+        });
+    }
 };
 
 const Camera = struct {
-    x: f32 = 0.0,
-    y: f32 = 0.0,
-    z: f32 = -1.0,
+    origin: Vec4 = .{
+        .z = -1,
+        .w = 1,
+    },
+
     yaw: f32 = 0.0,
     pitch: f32 = 0.0,
 
@@ -860,9 +1412,9 @@ const Camera = struct {
 
         // Translation (negate position)
         const trans = Mat4.fromArray([_]f32{
-            1.0, 0.0, 0.0, -self.x,
-            0.0, 1.0, 0.0, -self.y,
-            0.0, 0.0, 1.0, -self.z,
+            1.0, 0.0, 0.0, -self.origin.x,
+            0.0, 1.0, 0.0, -self.origin.y,
+            0.0, 0.0, 1.0, -self.origin.z,
             0.0, 0.0, 0.0, 1.0,
         });
 
@@ -871,13 +1423,13 @@ const Camera = struct {
     }
 
     fn moveForward(self: *Camera, amount: f32) void {
-        self.x += @cos(self.pitch) * @sin(self.yaw) * amount;
-        self.z += @cos(self.pitch) * @cos(self.yaw) * amount;
+        self.origin.x += @cos(self.pitch) * @sin(self.yaw) * amount;
+        self.origin.z += @cos(self.pitch) * @cos(self.yaw) * amount;
     }
 
     fn moveRight(self: *Camera, amount: f32) void {
-        self.x += @cos(self.yaw) * amount;
-        self.z -= @sin(self.yaw) * amount;
+        self.origin.x += @cos(self.yaw) * amount;
+        self.origin.z -= @sin(self.yaw) * amount;
     }
 
     fn lookUp(self: *Camera, amount: f32) void {
@@ -888,53 +1440,19 @@ const Camera = struct {
         self.yaw += amount;
     }
 
-    fn rayTowards(self: *Camera, x: f32, y: f32) Ray {
+    fn rayTowards(self: Camera, x: f32, y: f32) Ray {
         const view = self.getViewMatrix();
 
         const direction = Vec4.fromArray([_]f32{ x, y, 1.0, 0.0 });
 
-        const origin = Vec4.fromArray([_]f32{ self.x, self.y, self.z, 1 });
-
         const inverse_view = view.homogeneousInverse();
 
         return .{
-            .origin = origin,
+            .origin = self.origin,
             .direction = inverse_view.vecMul(direction),
         };
     }
 };
-
-const Ray = struct {
-    origin: Vec4,
-    direction: Vec4,
-};
-
-const Plane = struct {
-    origin: Vec4,
-    normal: Vec4,
-};
-
-fn intersectRayPlane(r: Ray, p: Plane) ?f32 {
-    // Equations
-
-    // Plane: (v - p.origin) * p.normal = 0
-    // ray: v = r.origin + r.direction * t = 0
-
-    // (r.origin + r.direction * t - p.origin) * p.normal = 0
-    //
-    // t * (r.direction * p.normal) = (p.origin - r.origin) * p.normal
-    //
-    // t = (p.origin - r.origin) * p.normal / r.direction * p.normal
-
-    const num = (p.origin.sub(r.origin)).scalarProd(p.normal);
-    const denum = r.direction.scalarProd(p.normal);
-
-    if (@abs(denum) < 1e-6) {
-        return null;
-    }
-
-    return num / denum;
-}
 
 const MovementKey = enum {
     w,
@@ -948,17 +1466,22 @@ const MovementKey = enum {
     l,
 };
 
-const Movement = struct {
-    held: std.EnumSet(MovementKey),
-};
-
 const Pointer = struct {
     x: f32 = 0.0,
     y: f32 = 0.0,
 };
 
 fn timeMsec() u32 {
-    const ts = std.posix.clock_gettime(std.posix.CLOCK.MONOTONIC) catch unreachable;
+    const ts = std.posix.clock_gettime(std.posix.CLOCK.MONOTONIC) catch @panic("");
     const time_msec: u32 = @intCast(@mod(ts.sec * 1000 + @divTrunc(ts.nsec, 1_000_000), std.math.maxInt(u32)));
     return time_msec;
+}
+
+fn translateScaleXY(x: f32, y: f32, sx: f32, sy: f32) Mat4 {
+    return .fromArray([_]f32{
+        sx,  0.0, 0.0, x,
+        0.0, sy,  0.0, y,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    });
 }
