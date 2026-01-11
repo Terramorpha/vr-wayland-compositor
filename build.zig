@@ -56,7 +56,10 @@ pub fn build(b: *std.Build) void {
     exe.linkSystemLibrary("xkbcommon");
     exe.linkSystemLibrary("pixman-1");
     exe.linkSystemLibrary("GLESv2");
+    exe.linkSystemLibrary("EGL");
+    exe.linkSystemLibrary("GL");
     exe.linkSystemLibrary("wlroots-0.19");
+    exe.linkSystemLibrary("openxr");
 
     b.installArtifact(exe);
     const run_step = b.step("run", "Run the app");

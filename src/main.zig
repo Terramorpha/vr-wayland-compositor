@@ -1,3 +1,5 @@
+// main.zig
+
 const std = @import("std");
 const posix = std.posix;
 const gpa = std.heap.c_allocator;
@@ -5,6 +7,7 @@ const gpa = std.heap.c_allocator;
 const wl = @import("wayland").server.wl;
 const wlr = @import("wlroots");
 const xkb = @import("xkbcommon");
+const Backend = @import("./Backend.zig");
 
 const arrays = @import("./arrays.zig");
 const Mat4 = arrays.Mat4;
@@ -14,8 +17,9 @@ const Plane = shapes.Plane;
 const Ray = shapes.Ray;
 const Rect = shapes.Rect;
 
-const wlr_gles2 = @cImport({
+const wlr_c = @cImport({
     @cInclude("wlr/render/gles2.h");
+    @cInclude("wlr/render/allocator.h");
 });
 
 const gl = @cImport({
@@ -48,29 +52,32 @@ pub fn float(x: c_int) f32 {
 }
 
 pub fn main() anyerror!void {
+    const t = @import("./test_openxr.zig");
+    try t.main();
+
     // wlr.log.init(.debug, null);
 
-    var server: Server = undefined;
-    try server.init();
-    defer server.deinit();
+    // var server: Server = undefined;
+    // try server.init();
+    // defer server.deinit();
 
-    var buf: [11]u8 = undefined;
-    const socket = try server.wl_server.addSocketAuto(&buf);
+    // var buf: [11]u8 = undefined;
+    // const socket = try server.wl_server.addSocketAuto(&buf);
 
-    if (std.os.argv.len >= 2) {
-        const cmd = std.mem.span(std.os.argv[1]);
-        var child = std.process.Child.init(&[_][]const u8{ "/bin/sh", "-c", cmd }, gpa);
-        var env_map = try std.process.getEnvMap(gpa);
-        defer env_map.deinit();
-        try env_map.put("WAYLAND_DISPLAY", socket);
-        child.env_map = &env_map;
-        try child.spawn();
-    }
+    // if (std.os.argv.len >= 2) {
+    //     const cmd = std.mem.span(std.os.argv[1]);
+    //     var child = std.process.Child.init(&[_][]const u8{ "/bin/sh", "-c", cmd }, gpa);
+    //     var env_map = try std.process.getEnvMap(gpa);
+    //     defer env_map.deinit();
+    //     try env_map.put("WAYLAND_DISPLAY", socket);
+    //     child.env_map = &env_map;
+    //     try child.spawn();
+    // }
 
-    try server.backend.start();
+    // try server.backend.start();
 
-    std.log.info("Running compositor on WAYLAND_DISPLAY={s}", .{socket});
-    server.wl_server.run();
+    // std.log.info("Running compositor on WAYLAND_DISPLAY={s}", .{socket});
+    // server.wl_server.run();
 }
 
 const FpsCounter = struct {
@@ -99,9 +106,7 @@ const Server = struct {
     wl_server: *wl.Server,
     backend: *wlr.Backend,
     renderer: *wlr.Renderer,
-    allocator: *wlr.Allocator,
-    output_layout: *wlr.OutputLayout,
-    new_output: wl.Listener(*wlr.Output) = .init(newOutput),
+    // allocator: *wlr.Allocator,
     xdg_shell: *wlr.XdgShell,
     new_xdg_toplevel: wl.Listener(*wlr.XdgToplevel) = .init(newXdgToplevel),
     new_xdg_popup: wl.Listener(*wlr.XdgPopup) = .init(newXdgPopup),
@@ -152,18 +157,22 @@ const Server = struct {
     } = .{ .movement = .{} },
     pointer: Pointer = .{},
 
+    frame: wl.Listener(*Backend.FrameEvent) = .init(handleFrame),
+
     fn init(server: *Server) !void {
         const wl_server = try wl.Server.create();
         const loop = wl_server.getEventLoop();
-        const backend = try wlr.Backend.autocreate(loop, null);
-        const renderer = try wlr.Renderer.autocreate(backend);
-        const output_layout = try wlr.OutputLayout.create(wl_server);
+
+        const xr_backend = try Backend.create(loop);
+        const backend = &xr_backend.backend;
+
+        // const backend = try wlr.Backend.autocreate(loop, null);
+        const renderer = xr_backend.renderer;
         server.* = .{
             .wl_server = wl_server,
             .backend = backend,
             .renderer = renderer,
-            .allocator = try wlr.Allocator.autocreate(backend, renderer),
-            .output_layout = output_layout,
+            // .allocator = try wlr.Allocator.autocreate(backend, renderer),
             .xdg_shell = try wlr.XdgShell.create(wl_server, 3),
             .seat = try wlr.Seat.create(wl_server, "default"),
             .cursor = try wlr.Cursor.create(),
@@ -176,7 +185,6 @@ const Server = struct {
         _ = try wlr.Compositor.create(server.wl_server, 6, server.renderer);
         _ = try wlr.Subcompositor.create(server.wl_server);
         _ = try wlr.DataDeviceManager.create(server.wl_server);
-        server.backend.events.new_output.add(&server.new_output);
         server.xdg_shell.events.new_toplevel.add(&server.new_xdg_toplevel);
         server.xdg_shell.events.new_popup.add(&server.new_xdg_popup);
 
@@ -186,19 +194,19 @@ const Server = struct {
         server.seat.events.request_set_cursor.add(&server.request_set_cursor);
         server.seat.events.request_set_selection.add(&server.request_set_selection);
         server.keyboards.init();
-        server.cursor.attachOutputLayout(server.output_layout);
         try server.cursor_mgr.load(1);
         server.cursor.events.motion.add(&server.cursor_motion);
         server.cursor.events.motion_absolute.add(&server.cursor_motion_absolute);
         server.cursor.events.button.add(&server.cursor_button);
         server.cursor.events.axis.add(&server.cursor_axis);
         server.cursor.events.frame.add(&server.cursor_frame);
+
+        xr_backend.frame.add(&server.frame);
     }
 
     fn deinit(server: *Server) void {
         server.wl_server.destroyClients();
         server.new_input.link.remove();
-        server.new_output.link.remove();
         server.new_xdg_toplevel.link.remove();
         server.new_xdg_popup.link.remove();
         server.request_set_cursor.link.remove();
@@ -211,24 +219,6 @@ const Server = struct {
         server.backend.destroy();
         server.wl_server.destroy();
         if (server.shader_program) |*program| program.deinit();
-    }
-
-    fn newOutput(listener: *wl.Listener(*wlr.Output), wlr_output: *wlr.Output) void {
-        const server: *Server = @fieldParentPtr("new_output", listener);
-        if (!wlr_output.initRender(server.allocator, server.renderer)) return;
-        var state = wlr.Output.State.init();
-        defer state.finish();
-        state.setEnabled(true);
-
-        // state.setScale(64.0);
-
-        if (wlr_output.preferredMode()) |mode| state.setMode(mode);
-        if (!wlr_output.commitState(&state)) return;
-        Output.create(server, wlr_output) catch {
-            std.log.err("failed to allocate new output", .{});
-            wlr_output.destroy();
-            return;
-        };
     }
 
     fn newXdgToplevel(listener: *wl.Listener(*wlr.XdgToplevel), xdg_toplevel: *wlr.XdgToplevel) void {
@@ -246,14 +236,6 @@ const Server = struct {
             .kind = .{
                 .toplevel = .{
                     .base = xdg_toplevel,
-                    .pose = .{ .origin = .{
-                        .x = 0.0,
-                        .y = 0.0,
-                        .z = 0.1,
-                        .w = 1.0,
-                    }, .normal = .{
-                        .z = -1.0,
-                    } },
                 },
             },
         };
@@ -640,202 +622,184 @@ const Server = struct {
     }
 };
 
-const Output = struct {
-    server: *Server,
-    wlr_output: *wlr.Output,
-    frame: wl.Listener(*wlr.Output) = .init(handleFrame),
-    request_state: wl.Listener(*wlr.Output.event.RequestState) = .init(handleRequestState),
-    destroy: wl.Listener(*wlr.Output) = .init(handleDestroy),
+fn handleFrame(listener: *wl.Listener(*Backend.FrameEvent), event: *Backend.FrameEvent) void {
+    const server: *Server = @fieldParentPtr("frame", listener);
+    _ = server; // autofix
 
-    fn create(server: *Server, wlr_output: *wlr.Output) !void {
-        const output = try gpa.create(Output);
-        output.* = .{ .server = server, .wlr_output = wlr_output };
-        wlr_output.events.frame.add(&output.frame);
-        wlr_output.events.request_state.add(&output.request_state);
-        wlr_output.events.destroy.add(&output.destroy);
-        const layout_output = try server.output_layout.addAuto(wlr_output);
-        _ = layout_output;
-    }
+    for (event.eyes) |eye| {
+        const view = eye.viewMatrix();
+        const projection = eye.projectionMatrix();
 
-    fn handleFrame(listener: *wl.Listener(*wlr.Output), _: *wlr.Output) void {
-        const output: *Output = @fieldParentPtr("frame", listener);
-        const server = output.server;
+        // Add this before creating the FBO
+        // gl.glBindTexture(gl.GL_TEXTURE_2D, eye.gl_texture);
+        // var width: gl.GLint = 0;
+        // var height: gl.GLint = 0;
+        // gl.glGetTexLevelParameteriv(gl.GL_TEXTURE_2D, 0, 0x1000, &width); // GL_TEXTURE_WIDTH
+        // gl.glGetTexLevelParameteriv(gl.GL_TEXTURE_2D, 0, 0x1001, &height); // GL_TEXTURE_HEIGHT
+        // std.log.info("Texture {} actual size: {}x{} (expected {}x{})", .{ eye.gl_texture, width, height, eye.width, eye.height });
 
-        // Logging
+        var fbo: gl.GLuint = undefined;
+        gl.glGenFramebuffers(1, &fbo);
+        gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, fbo);
+        gl.glFramebufferTexture2D(gl.GL_FRAMEBUFFER, gl.GL_COLOR_ATTACHMENT0, gl.GL_TEXTURE_2D, eye.gl_texture, 0);
 
-        // std.log.info("active window: {}", .{server.active != null});
+        const status = gl.glCheckFramebufferStatus(gl.GL_FRAMEBUFFER);
+        std.log.info("  FBO status: 0x{X} (complete=0x8CD5)", .{status});
 
-        // Movement
+        if (status != gl.GL_FRAMEBUFFER_COMPLETE) {
+            std.log.err("FBO incomplete: 0x{X}", .{status});
+            gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, 0);
+            gl.glDeleteFramebuffers(1, &fbo);
+            @panic("");
+        }
 
-        server.tick();
+        // Reset ALL relevant GL state
+        gl.glViewport(0, 0, @intCast(eye.width), @intCast(eye.height));
+        gl.glDisable(gl.GL_SCISSOR_TEST);
+        gl.glDisable(gl.GL_DEPTH_TEST);
+        gl.glDisable(gl.GL_STENCIL_TEST);
+        gl.glDisable(gl.GL_BLEND);
+        gl.glDisable(gl.GL_CULL_FACE);
+        gl.glColorMask(gl.GL_TRUE, gl.GL_TRUE, gl.GL_TRUE, gl.GL_TRUE);
+        gl.glUseProgram(0);
+        gl.glBindBuffer(gl.GL_ARRAY_BUFFER, 0);
+        gl.glBindBuffer(gl.GL_ELEMENT_ARRAY_BUFFER, 0);
+        gl.glBindTexture(gl.GL_TEXTURE_2D, 0);
 
-        // End of movement
+        // Check for errors
+        var err = gl.glGetError();
+        while (err != gl.GL_NO_ERROR) : (err = gl.glGetError()) {
+            std.log.err("GL error before clear: 0x{X}", .{err});
+        }
 
-        // Start of rendering stuff
-        const DRM_FORMAT_MOD_INTEL_Y_TILED_CCS: u64 = 0x0100000000000004;
-        var modifiers = [_]u64{DRM_FORMAT_MOD_INTEL_Y_TILED_CCS};
-        const drm_format = wlr.DrmFormat{
-            .format = drm.DRM_FORMAT_XRGB8888,
-            .len = 1,
-            .capacity = 1,
-            .modifiers = &modifiers,
-        };
-
-        const buffer = server.allocator.createBuffer(output.wlr_output.width, output.wlr_output.height, &drm_format) orelse {
-            std.log.err("BUFFER CREATION FAILED", .{});
-            return;
-        };
-        defer buffer.drop();
-
-        const pass = server.renderer.beginBufferPass(buffer, null) catch {
-            std.log.err("beginBufferPass failed", .{});
-            return;
-        };
-
-        const shader_program = if (server.shader_program) |program|
-            program
-        else blk: {
-            const prog = ShaderProgram.init() catch |err| {
-                std.log.err("Failed to init shader: {}", .{err});
-                return;
-            };
-            server.shader_program = prog;
-            break :blk prog;
-        };
-
-        gl.glViewport(0, 0, @intCast(output.wlr_output.width), @intCast(output.wlr_output.height));
-        gl.glClearColor(0.2, 0.2, 0.2, 1.0); // Dark gray, not red
+        gl.glClearColor(0.2, 0.2, 0.2, 1.0);
         gl.glClear(gl.GL_COLOR_BUFFER_BIT);
 
-        gl.glTexParameterf(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MAX_ANISOTROPY_EXT, 16.0);
-        // Enable alpha blending
-        gl.glEnable(gl.GL_BLEND);
-        gl.glBlendFunc(gl.GL_SRC_ALPHA, gl.GL_ONE_MINUS_SRC_ALPHA);
-
-        const view = server.camera.getViewMatrix();
-
-        const projection = mat4Perspective(std.math.pi / 2.0, 1.0, 0.1, 100.0);
-
-        var sorted_windows = server.windowsInOrder();
-        defer sorted_windows.deinit(gpa);
-
-        for (sorted_windows.items) |entry| {
-            const tl = entry.window;
-            const rect = tl.rect();
-            const model_to_world = rect.model2World();
-
-            output.renderSurface(
-                shader_program,
-                tl.surface(),
-                model_to_world,
-                view,
-                projection,
-            );
+        err = gl.glGetError();
+        if (err != gl.GL_NO_ERROR) {
+            std.log.err("GL error after clear: 0x{X}", .{err});
         }
 
-        _ = pass.submit();
+        // NOW try rendering the test quad
+        renderTestQuad(view, projection);
 
-        var state = wlr.Output.State.init();
-        defer state.finish();
-        state.setBuffer(buffer);
-        if (!output.wlr_output.commitState(&state)) {
-            std.log.err("COMMIT FAILED!", .{});
+        err = gl.glGetError();
+        if (err != gl.GL_NO_ERROR) {
+            std.log.err("GL error after render: 0x{X}", .{err});
         }
 
-        server.fps_counter.tick();
+        gl.glFlush();
+        gl.glFinish();
+
+        gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, 0);
+        gl.glDeleteFramebuffers(1, &fbo);
+    }
+}
+
+fn renderSubsurface(
+    shader_program: ShaderProgram,
+    subsurface: *wlr.Subsurface,
+    model: Mat4,
+    view: Mat4,
+    projection: Mat4,
+    when: *const std.os.linux.timespec,
+) void {
+    const parent_surface = subsurface.parent;
+    const surface = subsurface.surface;
+
+    defer subsurface.surface.sendFrameDone(when);
+
+    const texture = subsurface.surface.getTexture() orelse @panic("");
+    const offset_x = @as(f32, @floatFromInt(subsurface.current.x)) / @as(f32, @floatFromInt(parent_surface.current.width)) - 0.5;
+    const offset_y = @as(f32, @floatFromInt(subsurface.current.y)) / @as(f32, @floatFromInt(parent_surface.current.height)) - 0.5;
+    const scale_x = @as(f32, @floatFromInt(surface.current.width)) / @as(f32, @floatFromInt(parent_surface.current.width)) - 0.5;
+    const scale_y = @as(f32, @floatFromInt(surface.current.height)) / @as(f32, @floatFromInt(parent_surface.current.height)) - 0.5;
+
+    const pre_model = translateScaleXY(offset_x, offset_y, scale_x, scale_y);
+
+    var attribs: wlr_c.struct_wlr_gles2_texture_attribs = undefined;
+    wlr_c.wlr_gles2_texture_get_attribs(@ptrCast(@alignCast(@constCast(texture))), &attribs);
+
+    const complete_model = model.matMul(pre_model);
+
+    shader_program.renderTexturedQuad(attribs.tex, complete_model, view, projection);
+}
+
+fn renderSurface(shader_program: ShaderProgram, surface: *wlr.Surface, model: Mat4, view: Mat4, projection: Mat4) void {
+    const ts = std.posix.clock_gettime(.MONOTONIC) catch @panic("");
+
+    // Under
+    var under_it = surface.current.subsurfaces_below.iterator(.reverse);
+    while (under_it.next()) |st| {
+        const subsurface: *wlr.Subsurface = @fieldParentPtr("current", st);
+        renderSubsurface(
+            shader_program,
+            subsurface,
+            model,
+            view,
+            projection,
+            &ts,
+        );
     }
 
-    fn renderSubsurface(
-        self: *@This(),
-        shader_program: ShaderProgram,
-        subsurface: *wlr.Subsurface,
-        model: Mat4,
-        view: Mat4,
-        projection: Mat4,
-        when: *const std.os.linux.timespec,
-    ) void {
-        _ = self; // autofix
+    const texture = surface.getTexture() orelse @panic("");
 
-        const parent_surface = subsurface.parent;
-        const surface = subsurface.surface;
+    var attribs: wlr_c.struct_wlr_gles2_texture_attribs = undefined;
+    wlr_c.wlr_gles2_texture_get_attribs(@ptrCast(@alignCast(@constCast(texture))), &attribs);
+    shader_program.renderTexturedQuad(attribs.tex, model, view, projection);
 
-        defer subsurface.surface.sendFrameDone(when);
-        const texture = subsurface.surface.getTexture() orelse @panic("");
-        const offset_x = @as(f32, @floatFromInt(subsurface.current.x)) / @as(f32, @floatFromInt(parent_surface.current.width)) - 0.5;
-        const offset_y = @as(f32, @floatFromInt(subsurface.current.y)) / @as(f32, @floatFromInt(parent_surface.current.height)) - 0.5;
+    {
+        // Tests
 
-        const scale_x = @as(f32, @floatFromInt(surface.current.width)) / @as(f32, @floatFromInt(parent_surface.current.width)) - 0.5;
-        const scale_y = @as(f32, @floatFromInt(surface.current.height)) / @as(f32, @floatFromInt(parent_surface.current.height)) - 0.5;
+        const v: Vec4 = .{
+            .x = 0,
+            .y = 0,
+            .z = 0,
+            .w = 1,
+        };
 
-        const pre_model = translateScaleXY(offset_x, offset_y, scale_x, scale_y);
+        const v_world = model.vecMul(v);
+        std.log.info("world: {}", .{v_world});
 
-        var attribs: wlr_gles2.struct_wlr_gles2_texture_attribs = undefined;
-        wlr_gles2.wlr_gles2_texture_get_attribs(@ptrCast(@alignCast(@constCast(texture))), &attribs);
+        const v_view = view.vecMul(v_world);
+        std.log.info("view: {}", .{v_view});
 
-        const complete_model = model.matMul(pre_model);
-
-        shader_program.renderTexturedQuad(attribs.tex, complete_model, view, projection);
+        const v_proj = projection.vecMul(v_view);
+        std.log.info("proj: {}", .{v_proj});
     }
 
-    fn renderSurface(self: *@This(), shader_program: ShaderProgram, surface: *wlr.Surface, model: Mat4, view: Mat4, projection: Mat4) void {
-        const ts = std.posix.clock_gettime(.MONOTONIC) catch @panic("");
+    surface.sendFrameDone(&ts);
 
-        // Under
-        var under_it = surface.current.subsurfaces_below.iterator(.reverse);
-        while (under_it.next()) |st| {
-            const subsurface: *wlr.Subsurface = @fieldParentPtr("current", st);
-            self.renderSubsurface(
-                shader_program,
-                subsurface,
-                model,
-                view,
-                projection,
-                &ts,
-            );
-        }
-
-        const texture = surface.getTexture() orelse @panic("");
-
-        var attribs: wlr_gles2.struct_wlr_gles2_texture_attribs = undefined;
-        wlr_gles2.wlr_gles2_texture_get_attribs(@ptrCast(@alignCast(@constCast(texture))), &attribs);
-        shader_program.renderTexturedQuad(attribs.tex, model, view, projection);
-        surface.sendFrameDone(&ts);
-
-        // Under
-        var over_it = surface.current.subsurfaces_above.iterator(.forward);
-        while (over_it.next()) |st| {
-            const subsurface: *wlr.Subsurface = @fieldParentPtr("current", st);
-            self.renderSubsurface(
-                shader_program,
-                subsurface,
-                model,
-                view,
-                projection,
-                &ts,
-            );
-        }
+    // Under
+    var over_it = surface.current.subsurfaces_above.iterator(.forward);
+    while (over_it.next()) |st| {
+        const subsurface: *wlr.Subsurface = @fieldParentPtr("current", st);
+        renderSubsurface(
+            shader_program,
+            subsurface,
+            model,
+            view,
+            projection,
+            &ts,
+        );
     }
-
-    fn handleRequestState(listener: *wl.Listener(*wlr.Output.event.RequestState), event: *wlr.Output.event.RequestState) void {
-        const output: *Output = @fieldParentPtr("request_state", listener);
-        _ = output.wlr_output.commitState(event.state);
-    }
-
-    fn handleDestroy(listener: *wl.Listener(*wlr.Output), _: *wlr.Output) void {
-        const output: *Output = @fieldParentPtr("destroy", listener);
-        output.frame.link.remove();
-        output.request_state.link.remove();
-        output.destroy.link.remove();
-        gpa.destroy(output);
-    }
-};
+}
 
 const Window = struct {
     const ToplevelKind = struct {
         base: *wlr.XdgToplevel,
         request_move: wl.Listener(*wlr.XdgToplevel.event.Move) = .init(handleRequestMove),
         request_resize: wl.Listener(*wlr.XdgToplevel.event.Resize) = .init(handleRequestResize),
-        pose: Plane,
+        pose: Plane = default_plane,
+
+        const default_plane: Plane = .{ .origin = .{
+            .x = 0.0,
+            .y = 0.0,
+            .z = -0.5,
+            .w = 1.0,
+        }, .normal = .{
+            .z = 1.0,
+        } };
 
         fn window(kind: *@This()) *Window {
             return @fieldParentPtr("kind", kind);
@@ -1109,10 +1073,12 @@ const Keyboard = struct {
                         xkb.Keysym.j => .j,
                         xkb.Keysym.k => .k,
                         xkb.Keysym.l => .l,
+                        xkb.Keysym.q => if (event.state == .pressed) {
+                            server.wl_server.destroy();
+                            continue;
+                        } else null,
                         xkb.Keysym.Escape => if (event.state == .pressed) {
                             std.log.info("switching to normal mode", .{});
-                            const state = keybindings.KeybindState.init(gpa, KEYBINDS) catch unreachable;
-                            _ = state; // autofix
                             server.keyboard_mode = .normal;
                             continue;
                         } else null,
@@ -1484,4 +1450,113 @@ fn translateScaleXY(x: f32, y: f32, sx: f32, sy: f32) Mat4 {
         0.0, 0.0, 1.0, 0.0,
         0.0, 0.0, 0.0, 1.0,
     });
+}
+
+const TestRenderer = struct {
+    program: c_uint,
+    vbo: c_uint,
+    ebo: c_uint,
+    initialized: bool = false,
+
+    fn init() !@This() {
+        const vertex_src =
+            \\attribute vec3 aPos;
+            \\uniform mat4 model;
+            \\uniform mat4 view;
+            \\uniform mat4 projection;
+            \\void main() {
+            \\    gl_Position = projection * view * model * vec4(aPos, 1.0);
+            \\}
+        ;
+
+        const fragment_src =
+            \\precision mediump float;
+            \\void main() {
+            \\    gl_FragColor = vec4(1.0, 0.0, 1.0, 1.0);
+            \\}
+        ;
+
+        const vertex_shader = try compileShader(vertex_src, gl.GL_VERTEX_SHADER);
+        defer gl.glDeleteShader(vertex_shader);
+        const fragment_shader = try compileShader(fragment_src, gl.GL_FRAGMENT_SHADER);
+        defer gl.glDeleteShader(fragment_shader);
+
+        const program = gl.glCreateProgram();
+        gl.glAttachShader(program, vertex_shader);
+        gl.glAttachShader(program, fragment_shader);
+        gl.glLinkProgram(program);
+
+        var success: c_int = undefined;
+        gl.glGetProgramiv(program, gl.GL_LINK_STATUS, &success);
+        if (success == 0) {
+            return error.ShaderLinkingFailed;
+        }
+
+        const vertices = [_]f32{
+            -0.5, -0.5, 0.0,
+            0.5,  -0.5, 0.0,
+            0.5,  0.5,  0.0,
+            -0.5, 0.5,  0.0,
+        };
+        const indices = [_]c_uint{ 0, 1, 2, 2, 3, 0 };
+
+        var vbo: c_uint = undefined;
+        var ebo: c_uint = undefined;
+        gl.glGenBuffers(1, &vbo);
+        gl.glGenBuffers(1, &ebo);
+        gl.glBindBuffer(gl.GL_ARRAY_BUFFER, vbo);
+        gl.glBufferData(gl.GL_ARRAY_BUFFER, @sizeOf(@TypeOf(vertices)), &vertices, gl.GL_STATIC_DRAW);
+        gl.glBindBuffer(gl.GL_ELEMENT_ARRAY_BUFFER, ebo);
+        gl.glBufferData(gl.GL_ELEMENT_ARRAY_BUFFER, @sizeOf(@TypeOf(indices)), &indices, gl.GL_STATIC_DRAW);
+        gl.glBindBuffer(gl.GL_ARRAY_BUFFER, 0);
+        gl.glBindBuffer(gl.GL_ELEMENT_ARRAY_BUFFER, 0);
+
+        return .{ .program = program, .vbo = vbo, .ebo = ebo, .initialized = true };
+    }
+
+    fn render(self: *const @This(), model: Mat4, view: Mat4, projection: Mat4) void {
+        gl.glUseProgram(self.program);
+
+        gl.glBindBuffer(gl.GL_ARRAY_BUFFER, self.vbo);
+        gl.glBindBuffer(gl.GL_ELEMENT_ARRAY_BUFFER, self.ebo);
+
+        const pos_attrib = gl.glGetAttribLocation(self.program, "aPos");
+        gl.glEnableVertexAttribArray(@intCast(pos_attrib));
+        gl.glVertexAttribPointer(@intCast(pos_attrib), 3, gl.GL_FLOAT, gl.GL_FALSE, 3 * @sizeOf(f32), null);
+
+        const model_loc = gl.glGetUniformLocation(self.program, "model");
+        const view_loc = gl.glGetUniformLocation(self.program, "view");
+        const proj_loc = gl.glGetUniformLocation(self.program, "projection");
+
+        gl.glUniformMatrix4fv(model_loc, 1, gl.GL_TRUE, &model.data);
+        gl.glUniformMatrix4fv(view_loc, 1, gl.GL_TRUE, &view.data);
+        gl.glUniformMatrix4fv(proj_loc, 1, gl.GL_TRUE, &projection.data);
+
+        gl.glDrawElements(gl.GL_TRIANGLES, 6, gl.GL_UNSIGNED_INT, null);
+
+        gl.glDisableVertexAttribArray(@intCast(pos_attrib));
+        gl.glBindBuffer(gl.GL_ARRAY_BUFFER, 0);
+        gl.glBindBuffer(gl.GL_ELEMENT_ARRAY_BUFFER, 0);
+    }
+};
+
+var test_renderer: ?TestRenderer = null;
+
+fn renderTestQuad(view: Mat4, projection: Mat4) void {
+    if (test_renderer == null) {
+        test_renderer = TestRenderer.init() catch |err| {
+            std.log.err("Failed to init test renderer: {}", .{err});
+            return;
+        };
+    }
+
+    // Identity model = quad at origin, size 1x1
+    const model = Mat4.fromArray([_]f32{
+        1, 0, 0, 0,
+        0, 1, 0, 0,
+        0, 0, 1, -0.5, // z = -0.5 (in front of camera)
+        0, 0, 0, 1,
+    });
+
+    test_renderer.?.render(model, view, projection);
 }
