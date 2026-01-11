@@ -52,32 +52,35 @@ pub fn float(x: c_int) f32 {
 }
 
 pub fn main() anyerror!void {
-    const t = @import("./test_openxr.zig");
-    try t.main();
+    // const t = @import("./test_openxr.zig");
+    // try t.main();
+    try trueMain();
+}
 
-    // wlr.log.init(.debug, null);
+pub fn trueMain() anyerror!void {
+    wlr.log.init(.debug, null);
 
-    // var server: Server = undefined;
-    // try server.init();
-    // defer server.deinit();
+    var server: Server = undefined;
+    try server.init();
+    defer server.deinit();
 
-    // var buf: [11]u8 = undefined;
-    // const socket = try server.wl_server.addSocketAuto(&buf);
+    var buf: [11]u8 = undefined;
+    const socket = try server.wl_server.addSocketAuto(&buf);
 
-    // if (std.os.argv.len >= 2) {
-    //     const cmd = std.mem.span(std.os.argv[1]);
-    //     var child = std.process.Child.init(&[_][]const u8{ "/bin/sh", "-c", cmd }, gpa);
-    //     var env_map = try std.process.getEnvMap(gpa);
-    //     defer env_map.deinit();
-    //     try env_map.put("WAYLAND_DISPLAY", socket);
-    //     child.env_map = &env_map;
-    //     try child.spawn();
-    // }
+    if (std.os.argv.len >= 2) {
+        const cmd = std.mem.span(std.os.argv[1]);
+        var child = std.process.Child.init(&[_][]const u8{ "/bin/sh", "-c", cmd }, gpa);
+        var env_map = try std.process.getEnvMap(gpa);
+        defer env_map.deinit();
+        try env_map.put("WAYLAND_DISPLAY", socket);
+        child.env_map = &env_map;
+        try child.spawn();
+    }
 
-    // try server.backend.start();
+    try server.backend.start();
 
-    // std.log.info("Running compositor on WAYLAND_DISPLAY={s}", .{socket});
-    // server.wl_server.run();
+    std.log.info("Running compositor on WAYLAND_DISPLAY={s}", .{socket});
+    server.wl_server.run();
 }
 
 const FpsCounter = struct {
@@ -624,19 +627,22 @@ const Server = struct {
 
 fn handleFrame(listener: *wl.Listener(*Backend.FrameEvent), event: *Backend.FrameEvent) void {
     const server: *Server = @fieldParentPtr("frame", listener);
-    _ = server; // autofix
+
+    // Initialize shader if needed
+    if (server.shader_program == null) {
+        server.shader_program = ShaderProgram.init() catch |err| {
+            std.log.err("Failed to init shader: {}", .{err});
+            return;
+        };
+    }
+    const shader = server.shader_program.?;
+
+    // Tick for camera movement
+    server.tick();
 
     for (event.eyes) |eye| {
         const view = eye.viewMatrix();
         const projection = eye.projectionMatrix();
-
-        // Add this before creating the FBO
-        // gl.glBindTexture(gl.GL_TEXTURE_2D, eye.gl_texture);
-        // var width: gl.GLint = 0;
-        // var height: gl.GLint = 0;
-        // gl.glGetTexLevelParameteriv(gl.GL_TEXTURE_2D, 0, 0x1000, &width); // GL_TEXTURE_WIDTH
-        // gl.glGetTexLevelParameteriv(gl.GL_TEXTURE_2D, 0, 0x1001, &height); // GL_TEXTURE_HEIGHT
-        // std.log.info("Texture {} actual size: {}x{} (expected {}x{})", .{ eye.gl_texture, width, height, eye.width, eye.height });
 
         var fbo: gl.GLuint = undefined;
         gl.glGenFramebuffers(1, &fbo);
@@ -644,48 +650,63 @@ fn handleFrame(listener: *wl.Listener(*Backend.FrameEvent), event: *Backend.Fram
         gl.glFramebufferTexture2D(gl.GL_FRAMEBUFFER, gl.GL_COLOR_ATTACHMENT0, gl.GL_TEXTURE_2D, eye.gl_texture, 0);
 
         const status = gl.glCheckFramebufferStatus(gl.GL_FRAMEBUFFER);
-        std.log.info("  FBO status: 0x{X} (complete=0x8CD5)", .{status});
-
         if (status != gl.GL_FRAMEBUFFER_COMPLETE) {
             std.log.err("FBO incomplete: 0x{X}", .{status});
             gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, 0);
             gl.glDeleteFramebuffers(1, &fbo);
-            @panic("");
+            continue;
         }
 
-        // Reset ALL relevant GL state
+        // Setup viewport and state
         gl.glViewport(0, 0, @intCast(eye.width), @intCast(eye.height));
         gl.glDisable(gl.GL_SCISSOR_TEST);
         gl.glDisable(gl.GL_DEPTH_TEST);
         gl.glDisable(gl.GL_STENCIL_TEST);
-        gl.glDisable(gl.GL_BLEND);
+        gl.glEnable(gl.GL_BLEND);
+        gl.glBlendFunc(gl.GL_ONE, gl.GL_ONE_MINUS_SRC_ALPHA);
         gl.glDisable(gl.GL_CULL_FACE);
         gl.glColorMask(gl.GL_TRUE, gl.GL_TRUE, gl.GL_TRUE, gl.GL_TRUE);
-        gl.glUseProgram(0);
-        gl.glBindBuffer(gl.GL_ARRAY_BUFFER, 0);
-        gl.glBindBuffer(gl.GL_ELEMENT_ARRAY_BUFFER, 0);
-        gl.glBindTexture(gl.GL_TEXTURE_2D, 0);
 
-        // Check for errors
-        var err = gl.glGetError();
-        while (err != gl.GL_NO_ERROR) : (err = gl.glGetError()) {
-            std.log.err("GL error before clear: 0x{X}", .{err});
-        }
-
-        gl.glClearColor(0.2, 0.2, 0.2, 1.0);
+        // Clear to background color
+        gl.glClearColor(0, 0, 0, 1.0);
         gl.glClear(gl.GL_COLOR_BUFFER_BIT);
 
-        err = gl.glGetError();
-        if (err != gl.GL_NO_ERROR) {
-            std.log.err("GL error after clear: 0x{X}", .{err});
-        }
+        // Render windows back-to-front
+        var windows_ordered = server.windowsInOrder();
+        defer windows_ordered.deinit(gpa);
 
-        // NOW try rendering the test quad
-        renderTestQuad(view, projection);
+        for (windows_ordered.items) |entry| {
+            const window = entry.window;
+            const surface = window.surface();
 
-        err = gl.glGetError();
-        if (err != gl.GL_NO_ERROR) {
-            std.log.err("GL error after render: 0x{X}", .{err});
+            // Get the texture from wlroots
+            const texture = surface.getTexture() orelse {
+                std.log.warn("Surface has no texture", .{});
+                continue;
+            };
+
+            var attribs: wlr_c.struct_wlr_gles2_texture_attribs = undefined;
+            wlr_c.wlr_gles2_texture_get_attribs(
+                @ptrCast(@alignCast(@constCast(texture))),
+                &attribs,
+            );
+
+            // std.log.info("Texture ID: {}, has_alpha: {}, target: 0x{X}", .{ attribs.tex, attribs.has_alpha, attribs.target });
+
+            // Build model matrix from window rect
+            const rect = window.rect();
+            const model = rect.model2World();
+
+            const endpoint = projection.vecMul(view.vecMul(model.vecMul(rect.plane.origin)));
+            _ = endpoint; // autofix
+            // std.log.info("rect: {}", .{rect});
+            // std.log.info("endpoint: {}", .{endpoint});
+            // Render the window
+            shader.renderTexturedQuad(attribs.tex, model, view, projection);
+
+            // Send frame done
+            const ts = std.posix.clock_gettime(.MONOTONIC) catch continue;
+            surface.sendFrameDone(&ts);
         }
 
         gl.glFlush();
@@ -694,6 +715,8 @@ fn handleFrame(listener: *wl.Listener(*Backend.FrameEvent), event: *Backend.Fram
         gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, 0);
         gl.glDeleteFramebuffers(1, &fbo);
     }
+
+    server.fps_counter.tick();
 }
 
 fn renderSubsurface(
@@ -819,8 +842,18 @@ const Window = struct {
     unmap: wl.Listener(void) = .init(handleUnmap),
     destroy: wl.Listener(void) = .init(handleDestroy),
 
-    fn handleCommit(listener: *wl.Listener(*wlr.Surface), _: *wlr.Surface) void {
+    fn handleCommit(listener: *wl.Listener(*wlr.Surface), wlr_surface: *wlr.Surface) void {
         const window: *Window = @fieldParentPtr("commit", listener);
+
+        const texture = wlr_surface.getTexture();
+        if (texture) |tex| {
+            if (wlr_surface.current.buffer) |buffer| {
+                const updated = tex.updateFromBuffer(buffer, &wlr_surface.buffer_damage);
+                _ = updated; // autofix
+                // std.log.info("Texture update from buffer: {}", .{updated});
+            }
+        }
+
         switch (window.kind) {
             .toplevel => |tl| {
                 if (tl.base.base.initial_commit) {
@@ -837,7 +870,7 @@ const Window = struct {
 
     fn handleMap(listener: *wl.Listener(void)) void {
         const window: *Window = @fieldParentPtr("map", listener);
-        // std.log.info("win: {}", .{window});
+        std.log.info("map", .{});
         window.server.windows.append(window);
     }
 
@@ -1193,10 +1226,10 @@ const ShaderProgram = struct {
         }
 
         const vertices = [_]f32{
-            -0.5, -0.5, 0.0, 0.0, 0.0,
-            0.5,  -0.5, 0.0, 1.0, 0.0,
-            0.5,  0.5,  0.0, 1.0, 1.0,
-            -0.5, 0.5,  0.0, 0.0, 1.0,
+            -0.5, -0.5, 0.0, 1.0, 1.0,
+            0.5,  -0.5, 0.0, 0.0, 1.0,
+            0.5,  0.5,  0.0, 0.0, 0.0,
+            -0.5, 0.5,  0.0, 1.0, 0.0,
         };
         const indices = [_]c_uint{ 0, 1, 2, 2, 3, 0 };
 
@@ -1217,8 +1250,17 @@ const ShaderProgram = struct {
     fn renderTexturedQuad(self: *const @This(), texture: c_uint, model: Mat4, view: Mat4, projection: Mat4) void {
         gl.glUseProgram(self.program);
 
+        if (texture == 0) {
+            std.log.err("Attempting to render with texture ID 0!", .{});
+            return;
+        }
+
         // SET TEXTURE PARAMETERS ON WLROOTS TEXTURE
         gl.glBindTexture(gl.GL_TEXTURE_2D, texture);
+        const bind_err = gl.glGetError();
+        if (bind_err != gl.GL_NO_ERROR) {
+            std.log.err("Error binding texture {}: 0x{X}", .{ texture, bind_err });
+        }
         gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MIN_FILTER, gl.GL_LINEAR);
         gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MAG_FILTER, gl.GL_LINEAR);
         gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_WRAP_S, gl.GL_CLAMP_TO_EDGE);

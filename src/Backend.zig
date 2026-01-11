@@ -17,6 +17,7 @@ const gl = @cImport({
 });
 
 const wlr_c = @cImport({
+    @cInclude("EGL/egl.h");
     @cInclude("wlr/render/egl.h");
     @cInclude("wlr/render/gles2.h");
 });
@@ -355,7 +356,12 @@ fn destroyImpl(backend: *wlr.Backend) callconv(.c) void {
 }
 
 fn getDrmFdImpl(backend: *wlr.Backend) callconv(.c) c_int {
-    _ = backend; // autofix
+    const self: *Backend = @fieldParentPtr("backend", backend);
+
+    // self.egl_context
+
+    _ = self; // autofix
+
     return -1;
 }
 
@@ -440,7 +446,14 @@ pub fn create(loop: *wl.EventLoop) !*@This() {
 
     std.log.info("EGL context created and made current", .{});
 
-    const renderer = wlr_c.wlr_gles2_renderer_create_with_drm_fd(-1);
+    const wlr_egl = wlr_c.wlr_egl_create_with_context(egl_display, egl_context);
+    if (wlr_egl == null) {
+        std.log.err("Failed to create wlr_egl with context", .{});
+        return error.WlrEglCreateFailed;
+    }
+    std.log.info("Created wlr_egl with shared context", .{});
+
+    const renderer = wlr_c.wlr_gles2_renderer_create(wlr_egl);
 
     var instance = try xr.Instance.create();
 
@@ -482,42 +495,4 @@ pub fn create(loop: *wl.EventLoop) !*@This() {
     backend.backend.events.new_output.init();
 
     return backend;
-}
-
-fn renderToTexture(gl_texture: u32, width: u32, height: u32, eye_index: usize) void {
-    var fbo: gl.GLuint = undefined;
-    gl.glGenFramebuffers(1, &fbo);
-    gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, fbo);
-    gl.glFramebufferTexture2D(gl.GL_FRAMEBUFFER, gl.GL_COLOR_ATTACHMENT0, gl.GL_TEXTURE_2D, gl_texture, 0);
-
-    // Check framebuffer status
-    const status = gl.glCheckFramebufferStatus(gl.GL_FRAMEBUFFER);
-    if (status != gl.GL_FRAMEBUFFER_COMPLETE) {
-        std.log.err("Framebuffer incomplete: 0x{X}", .{status});
-        @panic("error");
-    }
-
-    gl.glViewport(0, 0, @intCast(width), @intCast(height));
-
-    gl.glDisable(gl.GL_SCISSOR_TEST);
-
-    if (eye_index == 0) {
-        gl.glClearColor(0.0, 1.0, 0.0, 1.0); // Green instead of red
-    } else {
-        gl.glClearColor(1.0, 1.0, 0.0, 1.0); // Yellow instead of blue
-    }
-
-    // if (eye_index == 0) {
-    //     gl.glClearColor(1.0, 0.0, 0.0, 1.0);
-    // } else {
-    //     gl.glClearColor(0.0, 0.0, 1.0, 1.0);
-    // }
-    gl.glClear(gl.GL_COLOR_BUFFER_BIT);
-
-    // CRITICAL: Ensure rendering is complete before releasing to OpenXR
-    gl.glFlush();
-    gl.glFinish();
-
-    gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, 0);
-    gl.glDeleteFramebuffers(1, &fbo);
 }
