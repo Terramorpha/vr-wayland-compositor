@@ -663,7 +663,7 @@ fn handleFrame(listener: *wl.Listener(*Backend.FrameEvent), event: *Backend.Fram
         gl.glDisable(gl.GL_DEPTH_TEST);
         gl.glDisable(gl.GL_STENCIL_TEST);
         gl.glEnable(gl.GL_BLEND);
-        gl.glBlendFunc(gl.GL_ONE, gl.GL_ONE_MINUS_SRC_ALPHA);
+        gl.glBlendFunc(gl.GL_SRC_ALPHA, gl.GL_ONE_MINUS_SRC_ALPHA);
         gl.glDisable(gl.GL_CULL_FACE);
         gl.glColorMask(gl.GL_TRUE, gl.GL_TRUE, gl.GL_TRUE, gl.GL_TRUE);
 

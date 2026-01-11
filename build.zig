@@ -36,7 +36,7 @@ pub fn build(b: *std.Build) void {
     wlroots.linkSystemLibrary("wlroots-0.19", .{});
 
     const exe = b.addExecutable(.{
-        .name = "zig_wayland",
+        .name = "vr-wayland-compositor",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/main.zig"),
             .target = target,
